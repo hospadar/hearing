@@ -1,0 +1,77 @@
+# XcodeGen spec for the iOS shell. The .xcodeproj is generated from this file by
+# scripts/build-ios.sh (or `xcodegen generate` in this directory) and is never
+# committed or hand-edited. Info.plist is also generated from the `info:` block.
+name: Hearing
+
+options:
+  bundleIdPrefix: org.hospadaruk
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+
+targets:
+  Hearing:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+
+    sources:
+      - path: Sources
+
+    dependencies:
+      # Rust core (libhearing_ffi.a for device + arm64 simulator), produced by
+      # scripts/build-ios.sh. Static library: linked, never embedded.
+      - framework: Frameworks/HearingCore.xcframework
+        embed: false
+
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Hearing
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: >-
+          Hearing plays the microphone live into your headphones and measures
+          how long the sound takes to reach your ears.
+        UIBackgroundModes:
+          - audio
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiredDeviceCapabilities:
+          - arm64
+
+    settings:
+      base:
+        PRODUCT_NAME: Hearing
+        PRODUCT_BUNDLE_IDENTIFIER: org.hospadaruk.hearing
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"          # iPhone only
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+
+        # Signing: automatic. Fill in your team ID here (or in Xcode's
+        # Signing & Capabilities tab, which is lost on regeneration).
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+
+        # C header of the Rust core, exposed through a bridging header.
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Hearing-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../../crates/hearing-ffi/include
+
+        # Swift 5 language mode, with full concurrency diagnostics surfaced as
+        # warnings so data-race problems are visible without blocking the build.
+        SWIFT_STRICT_CONCURRENCY: complete
+
+        # The xcframework only has an arm64 simulator slice.
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+
+        ENABLE_PREVIEWS: YES

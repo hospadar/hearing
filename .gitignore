@@ -11,3 +11,4 @@ xcuserdata/
 
 # macOS
 .DS_Store
+apps/ios/Info.plist
