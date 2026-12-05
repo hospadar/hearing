@@ -1,5 +1,6 @@
 import AudioToolbox
 import Darwin
+import Foundation
 
 /// The largest frame count one render callback may carry. iOS can ask for up to
 /// 4096 frames per slice (for example with the screen locked), so both the engine
@@ -94,6 +95,75 @@ private func hearingRenderCallback(
     return noErr
 }
 
+/// The engine pointer as seen from threads other than the main thread and the
+/// audio thread: today only the synchronous route-change observer (QA S1).
+///
+/// Ownership of the HcEngine pointer:
+/// - `AudioIO` (main actor) creates and frees the engine and is its owner. Its own
+///   control calls (setters, meters, latency) use `AudioIO.engine` directly: only
+///   the main actor ever frees the engine, so those calls cannot race with the free.
+/// - The render callback uses its own plain copy in `RenderContext`. It never
+///   touches this box or its lock. It stops before the engine is freed because
+///   `AudioIO.stop()` disposes of the audio unit first.
+/// - Any other thread must go through this box. `withEngine` runs its body while
+///   holding the lock, and `AudioIO` publishes the pointer here after creating the
+///   engine and calls `clear()` before `hc_engine_free`. `clear()` needs the lock,
+///   so it waits for any body still running on another thread. After it returns,
+///   no other thread can reach the pointer, and the free is safe. A body never
+///   sees a freed pointer and never needs the main actor.
+/// The lock is held only for a few wait-free setter calls, so the main thread is
+/// never blocked for long. hearing.h requires that hc_engine_new/free never race
+/// with another call; this box guarantees that for the off-main callers.
+final class EngineHandle: @unchecked Sendable {
+    // @unchecked Sendable: every access to the mutable state below happens with
+    // `lock` held.
+    private let lock = NSLock()
+    private var engine: OpaquePointer?
+    private var routeGuardCount: UInt64 = 0
+
+    /// Main actor only: makes a newly created engine reachable from other threads.
+    func publish(_ engine: OpaquePointer) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.engine = engine
+    }
+
+    /// Main actor only: call before hc_engine_free. Returns once no other thread
+    /// is using the pointer and none can start to.
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        engine = nil
+    }
+
+    /// Any thread (never the audio thread). Runs `body` with the engine held
+    /// alive, or does nothing if there is no engine. Keep `body` to wait-free
+    /// hearing.h setters: it runs with the lock held.
+    @discardableResult
+    func withEngine(_ body: (OpaquePointer) -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engine else { return false }
+        body(engine)
+        return true
+    }
+
+    /// Called by the synchronous route guard after it switched passthrough off,
+    /// so the UI can explain why (the engine itself does not know).
+    func noteRouteGuardFired() {
+        lock.lock()
+        defer { lock.unlock() }
+        routeGuardCount &+= 1
+    }
+
+    /// How many times the route guard has switched passthrough off since launch.
+    var routeGuardFired: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return routeGuardCount
+    }
+}
+
 struct AudioIOError: Error, CustomStringConvertible {
     let step: String
     let status: OSStatus
@@ -129,8 +199,11 @@ final class AudioIO {
         var oversizeCallbacks: Int = 0
     }
 
-    /// The engine, for control calls (setters, meters, latency). Nil when stopped.
+    /// The engine, for main-actor control calls (setters, meters, latency). Nil
+    /// when stopped. Other threads must use `engineHandle` instead.
     private(set) var engine: OpaquePointer?
+    /// Lock-protected view of `engine` for non-main threads (see EngineHandle).
+    nonisolated let engineHandle = EngineHandle()
     /// Format the unit and engine were built with. Nil when stopped.
     private(set) var format: Format?
     /// Increments every time a new engine is created, so a caller holding on to
@@ -163,8 +236,10 @@ final class AudioIO {
 
     /// Stops and disposes of the unit, then frees the engine and buffers.
     /// Order matters: the engine is freed only once the render callback can no
-    /// longer run.
+    /// longer run and no other thread can reach it through `engineHandle`.
     func stop() {
+        // First, so no other thread starts using the engine; waits for one that is.
+        engineHandle.clear()
         if let unit {
             AudioOutputUnitStop(unit)
             AudioUnitUninitialize(unit)
@@ -216,6 +291,7 @@ final class AudioIO {
                 status: noErr)
         }
         self.engine = engine
+        engineHandle.publish(engine)
         generation += 1
 
         // 2. Render context with a preallocated interleaved input buffer.

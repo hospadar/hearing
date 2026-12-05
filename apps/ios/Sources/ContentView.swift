@@ -9,6 +9,7 @@ struct ContentView: View {
                 StatusSection()
                 InputSection()
                 OutputSection()
+                SafetySection()
                 LatencySection()
                 ResultsSection()
             }
@@ -149,8 +150,9 @@ private struct OutputSection: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        let onPhone = model.session.info.outputIsBuiltInSpeakerOrReceiver
         Section("Output") {
+            // The switch shows the engine's state (read back ~20 times a second),
+            // not the last tap: the engine can turn passthrough off by itself.
             Toggle(isOn: Binding(
                 get: { model.passthroughOn },
                 set: { model.setPassthrough($0) }
@@ -158,23 +160,100 @@ private struct OutputSection: View {
                 Label("Passthrough", systemImage: "ear")
                     .font(.headline)
             }
-            .disabled(!model.isRunning)
+            .disabled(!model.isRunning || model.latencyRunning)
 
-            if onPhone && model.isRunning {
-                Callout(text: "Connect headphones or hearing aids. Passthrough stays off while sound would play from the iPhone itself, because the mic would pick it up and howl.")
-            }
             if let notice = model.passthroughNotice {
                 Callout(text: notice, systemImage: "info.circle.fill", tint: .blue)
+            }
+            // Display only (cached route); the real check runs on the live route
+            // when the switch is turned on.
+            if model.isRunning, !model.passthroughOn,
+               case .refused(let why) = model.outputVerdict, why != model.passthroughNotice {
+                Callout(text: why)
             }
 
             GainSlider(title: "Master gain", value: model.masterGainDb, range: -60...30) {
                 model.setMasterGain(db: $0)
+            }
+            if let notice = model.gainNotice {
+                Callout(text: notice, systemImage: "speaker.wave.1.fill", tint: .blue)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Output level")
                 MeterBar(peakDb: model.outputPeakDb, label: "Output level")
             }
             ValueRow(title: "Limiter reduction", value: String(format: "%.1f dB", model.limiterReductionDb))
+        }
+        // QA S2: Bluetooth / USB outputs may be speakers, so ask once per device.
+        .alert("Worn on your ears?",
+               isPresented: Binding(
+                   get: { model.pendingConfirmation != nil },
+                   set: { if !$0 { model.dismissEarDeviceQuestion() } }),
+               presenting: model.pendingConfirmation) { confirmation in
+            Button("Yes, worn in or on my ears") { model.confirmEarDevice(confirmation) }
+            Button("No", role: .cancel) { model.declineEarDevice() }
+        } message: { confirmation in
+            Text("\(confirmation.names)\n\n\(OutputPolicy.confirmationQuestion)")
+        }
+    }
+}
+
+// MARK: - Safety
+
+private struct SafetySection: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var confirmGuardOff = false
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { model.feedbackGuardEnabled },
+                set: { on in
+                    if on { model.setFeedbackGuard(enabled: true) } else { confirmGuardOff = true }
+                }
+            )) {
+                Label("Feedback guard", systemImage: "shield.lefthalf.filled")
+            }
+            .confirmationDialog("Turn off the feedback guard?", isPresented: $confirmGuardOff,
+                                titleVisibility: .visible) {
+                Button("Turn off", role: .destructive) { model.setFeedbackGuard(enabled: false) }
+            } message: {
+                Text("Without it, howling or sound from the wrong device keeps playing until you turn passthrough off yourself.")
+            }
+
+            ValueRow(title: "Times it turned passthrough off", value: "\(model.feedbackTrips)")
+
+            DisclosureGroup("Advanced") {
+                GainSlider(title: "Trip above limiter reduction of", value: model.feedbackThresholdDb,
+                           range: AppModel.feedbackThresholdRange) {
+                    model.setFeedbackThreshold(db: $0)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("For at least")
+                        Spacer()
+                        Text(String(format: "%.0f ms", model.feedbackHoldMs))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding(get: { model.feedbackHoldMs },
+                                          set: { model.setFeedbackHold(ms: $0.rounded()) }),
+                           in: AppModel.feedbackHoldRange, step: 10)
+                        .accessibilityLabel("Feedback guard hold time")
+                        .accessibilityValue(String(format: "%.0f milliseconds", model.feedbackHoldMs))
+                }
+                Button("Restore defaults (12 dB, 250 ms)") { model.resetFeedbackGuardSettings() }
+            }
+            .disabled(!model.feedbackGuardEnabled)
+
+            if model.confirmedDeviceCount > 0 {
+                Button("Forget \(model.confirmedDeviceCount) confirmed Bluetooth/USB device(s)") {
+                    model.forgetConfirmedDevices()
+                }
+            }
+        } header: {
+            Text("Safety")
+        } footer: {
+            Text("The feedback guard turns passthrough off when the limiter has to work hard for a while, as it does during howling or when sound comes out of the wrong device.")
         }
     }
 }
@@ -183,15 +262,17 @@ private struct OutputSection: View {
 
 private struct LatencySection: View {
     @EnvironmentObject private var model: AppModel
+    /// Runs requested, waiting for the user to acknowledge the instruction.
+    @State private var pendingRuns: Int?
 
     var body: some View {
         let info = model.session.info
         let channelCount = max(model.channels.count, 1)
         Section {
-            Text("Hold the earbud or hearing aid right against the microphone in use (the lav transmitter's mic if you use one), then run the test. It measures the full mic-to-ear delay, including every wireless link.")
+            Callout(text: "Take the earbud or hearing aid OUT of your ear and hold it against the microphone in use (the lav transmitter's mic if you use one). The test plays a sweep sound, starting quietly and getting louder only if it is not heard.",
+                    systemImage: "ear.trianglebadge.exclamationmark", tint: .orange)
+            Text("It measures the full mic-to-ear delay, including every wireless link. Passthrough is turned off for the test and stays off afterwards.")
                 .font(.callout)
-            Callout(text: "The test plays a short sweep sound through the current output.",
-                    systemImage: "speaker.wave.2.fill", tint: .blue)
 
             if channelCount > 1 {
                 Picker("Record channel", selection: $model.latencyChannel) {
@@ -210,21 +291,24 @@ private struct LatencySection: View {
             switch model.latencyPhase {
             case .idle:
                 HStack {
-                    Button("Run once") { model.runLatencyTest(times: 1) }
+                    Button("Run once") { pendingRuns = 1 }
                         .buttonStyle(.borderedProminent)
-                    Button("Run 5×") { model.runLatencyTest(times: 5) }
+                    Button("Run 5×") { pendingRuns = 5 }
                         .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity)
-            case .running(let run, let of):
+            case .running(let run, let of, let level):
                 HStack {
                     ProgressView()
-                    Text("Measuring \(run) of \(of)…")
+                    Text("Measuring \(run) of \(of) at \(formatDbfs(level))…")
                     Spacer()
                     Button("Cancel", role: .cancel) { model.cancelLatencyTest() }
                 }
             }
 
+            if let notice = model.latencyNotice {
+                Callout(text: notice, systemImage: "info.circle.fill", tint: .blue)
+            }
             if let r = model.lastResult {
                 LatencyResultView(record: r)
             }
@@ -233,6 +317,15 @@ private struct LatencySection: View {
             }
         } header: {
             Text("Latency test")
+        }
+        // QA M4: a clear instruction before anything is played.
+        .alert("Earbud out of your ear?",
+               isPresented: Binding(get: { pendingRuns != nil }, set: { if !$0 { pendingRuns = nil } }),
+               presenting: pendingRuns) { runs in
+            Button("It's out, start the test") { model.runLatencyTest(times: runs) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Take the earbud or hearing aid out of your ear and hold it against the microphone. The test plays a sweep sound; passthrough will be turned off.")
         }
     }
 }
@@ -252,10 +345,13 @@ private struct LatencyResultView: View {
                     .foregroundStyle(record.isReliable ? Color.secondary : Color.orange)
             case .noSignal:
                 Text("Sweep not detected").font(.title2.bold())
-                Text("Hold the earbud closer to the mic, or raise the volume.").foregroundStyle(.secondary)
+                Text("Hold the earbud closer to the mic, or raise the phone volume a little.").foregroundStyle(.secondary)
             case .timeout:
                 Text("Timed out").font(.title2.bold())
             }
+            Text("Test level \(formatDbfs(record.levelDbfs))")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             Text("OS reports \(formatMs(record.osTotalMs)) (in \(formatMs(record.osInputLatencyMs)) + out \(formatMs(record.osOutputLatencyMs))) · buffer \(record.bufferFrames) frames")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -297,7 +393,7 @@ private struct ResultsSection: View {
                             .font(.headline)
                             .monospacedDigit()
                         Text("\(r.inputName) → \(r.outputName)")
-                        Text("\(Int(r.sampleRate)) Hz · \(r.bufferFrames) frames · OS \(formatMs(r.osTotalMs)) · conf \(r.confidence.map { String(format: "%.1f", $0) } ?? "–")")
+                        Text("\(Int(r.sampleRate)) Hz · \(r.bufferFrames) frames · \(formatDbfs(r.levelDbfs)) · OS \(formatMs(r.osTotalMs)) · conf \(r.confidence.map { String(format: "%.1f", $0) } ?? "–")")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Text(r.timestamp.formatted(date: .omitted, time: .standard))

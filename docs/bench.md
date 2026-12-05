@@ -30,9 +30,17 @@ hearing-bench passthrough --input "USB" --in-channels 2 --seconds 30
 ```
 
 Prints four lines a second: per-channel input peak and RMS (dBFS), output peak, limiter
-gain reduction, ring fill range and glitch counts (`u` underruns, `o` overruns, `t`
-trims). Stop with Enter or `--seconds N`. Master gain starts at `--gain-db` (default
--20 dB); the limiter is always on (-1 dBFS ceiling).
+gain reduction, whether passthrough is on (`pt`), ring fill range and glitch counts
+(`u` underruns, `o` overruns, `t` trims). Stop with Enter or `--seconds N`. Master gain
+starts at `--gain-db` (default -20 dB); the limiter is always on (-1 dBFS ceiling).
+Passthrough fades in over about 150 ms (200 ms at the highest gains) and out in 5 ms.
+
+**Feedback guard.** The engine's feedback guard is on, as on the phone: if the limiter
+reduces the gain by more than `--guard-threshold-db` (default 12) for
+`--guard-hold-ms` (default 250) without a pause, the engine switches passthrough off
+and the bench stops with a `FEEDBACK GUARD TRIPPED` message. `--no-guard` turns it off.
+The guard sees the *excess* loop gain: a howl that is only a few dB above unity loop
+gain limits by only those few dB and does not trip it at the default threshold.
 
 **Speakers are refused.** Mic-to-speaker passthrough is an acoustic feedback loop. If
 the output looks like a speaker (for example "MacBook Pro Speakers") the bench prints a
@@ -51,9 +59,15 @@ Plays the engine's 80 ms chirp, records `--channel` (default 0), cross-correlate
 prints every run's delay (ms and frames), confidence and recorded peak, then the
 median, min, max and spread over the clean runs. Runs with an underrun, overrun, trim
 or stream error during the test are marked and left out of the summary. Passthrough
-stays off, so this is safe on speakers. Options: `--max-delay-ms` (search window,
-50–2000, default 1000), `--level-db` (chirp peak, -60 to -6 dBFS, default -12),
-`--rate`, `--frames`.
+stays off (a latency test always leaves it off), so this is safe on speakers. Options:
+`--max-delay-ms` (search window, 50–2000, default 1000), `--level-db` (chirp peak, -60
+to -6 dBFS, default -12), `--rate`, `--frames`.
+
+`NO SIGNAL` comes with a reason: the chirp was not found, the arrival was beyond the
+search window (raise `--max-delay-ms`), the recording held a click or tap rather than
+the chirp (the two halves of the chirp disagreed on the delay), or the audio was
+disturbed. With echoes the earliest strong arrival (at least half the strongest) is
+reported, not the loudest.
 
 ### `process`: offline WAV processing
 
@@ -63,9 +77,15 @@ hearing-bench process --in clip.wav --out clip_out.wav --frames 128 --gain-db 0
 
 Runs the file through the engine in blocks of exactly `--frames` (the last one may be
 shorter) and writes the same sample rate and format (`--float` writes 32-bit float).
-At 0 dB with the signal under the limiter ceiling, the output equals the input. The
-engine sums all input channels to mono and writes that mono signal to every output
+At 0 dB with the signal under the limiter ceiling, the output equals the input: the
+engine's gain smoothing is snapped to its targets before the first block
+(`Engine::snap_to_targets`, a Rust-only offline call), so the file is not faded in.
+The engine sums all input channels to mono and writes that mono signal to every output
 channel, so a stereo file comes back as identical channels.
+
+The feedback guard stays on, as on a device: a file that holds the limiter above
+12 dB for 250 ms is silent from that point, and the summary says `FEEDBACK GUARD
+TRIPPED at <time>`. `--no-guard` turns it off for loud test material.
 
 This is the harness for later DSP work: processing stages implement
 `hearing_bench::pipeline::Stage` and are added in `process::build_pipeline`. A stage
@@ -85,6 +105,18 @@ added. It reports measured against true delay and exits non-zero if they differ 
 more than one frame. The delay must be at least one block (`--frames`), because a
 software loopback cannot return audio within the same `process` call. CI runs this as
 a smoke test.
+
+### `perf`: cost of the real-time path
+
+```sh
+cargo run --release -p hearing-bench -- perf
+```
+
+Times `Engine::process` (2 output channels, passthrough on, guard on) at 1, 2 and 8
+input channels and block sizes 64 and 256, and prints nanoseconds per frame and the
+share of one core used at 48 kHz. "steady" is the normal case; "ramping" changes the
+master gain every block so every gain is always being smoothed. Only release-build
+numbers mean anything. `--seconds` and `--repeats` set the work per configuration.
 
 ## Speaker-to-mic latency on a Mac
 

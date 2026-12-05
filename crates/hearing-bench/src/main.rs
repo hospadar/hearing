@@ -1,7 +1,8 @@
 //! hearing-bench CLI. See docs/bench.md.
 
 use clap::{Args, Parser, Subcommand};
-use hearing_bench::live::{self, LatencyOptions, LiveOptions, PassthroughOptions};
+use hearing_bench::live::{self, GuardOptions, LatencyOptions, LiveOptions, PassthroughOptions};
+use hearing_bench::perf::{self, PerfOptions};
 use hearing_bench::process::{self, ProcessOptions};
 use hearing_bench::simulate::{self, SimulateOptions};
 use std::path::PathBuf;
@@ -66,6 +67,8 @@ enum Cmd {
         /// Allow passthrough to a built-in/loud speaker (acoustic feedback risk).
         #[arg(long)]
         allow_speakers: bool,
+        #[command(flatten)]
+        guard: GuardArgs,
     },
     /// Acoustic round-trip latency test (speaker->mic or earbud held to the mic).
     Latency {
@@ -101,6 +104,11 @@ enum Cmd {
         /// Write 32-bit float output.
         #[arg(long)]
         float: bool,
+        /// Turn the feedback guard off (on by default, as on a device: a file
+        /// that holds the limiter above 12 dB for 250 ms is silenced from
+        /// there on).
+        #[arg(long)]
+        no_guard: bool,
     },
     /// No hardware: loop the engine output back to its input through a known
     /// software delay and check the latency test recovers it.
@@ -124,6 +132,39 @@ enum Cmd {
         #[arg(long, default_value_t = -12.0, allow_negative_numbers = true)]
         level_db: f32,
     },
+    /// Measure the cost of Engine::process (ns per frame) at 1, 2 and 8
+    /// input channels and block sizes 64 and 256. Use a release build.
+    Perf {
+        /// Seconds of audio per repeat.
+        #[arg(long, default_value_t = 2.0)]
+        seconds: f64,
+        /// Repeats per configuration (the best is reported).
+        #[arg(long, default_value_t = 5)]
+        repeats: usize,
+    },
+}
+
+#[derive(Args, Clone)]
+struct GuardArgs {
+    /// Feedback guard threshold: limiter gain reduction in dB (clamped to 3..=40).
+    #[arg(long, default_value_t = hearing_core::DEFAULT_GUARD_THRESHOLD_DB)]
+    guard_threshold_db: f32,
+    /// Feedback guard hold time, ms (clamped to 20..=2000).
+    #[arg(long, default_value_t = hearing_core::DEFAULT_GUARD_HOLD_MS)]
+    guard_hold_ms: f32,
+    /// Turn the feedback guard off.
+    #[arg(long)]
+    no_guard: bool,
+}
+
+impl GuardArgs {
+    fn options(&self) -> GuardOptions {
+        GuardOptions {
+            enabled: !self.no_guard,
+            threshold_db: self.guard_threshold_db,
+            hold_ms: self.guard_hold_ms,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -135,11 +176,13 @@ fn main() -> ExitCode {
             gain_db,
             seconds,
             allow_speakers,
+            guard,
         } => live::run_passthrough(&PassthroughOptions {
             live: dev.live(),
             gain_db,
             seconds,
             allow_speakers,
+            guard: guard.options(),
         }),
         Cmd::Latency {
             dev,
@@ -161,12 +204,14 @@ fn main() -> ExitCode {
             frames,
             gain_db,
             float,
+            no_guard,
         } => process::process_file(&ProcessOptions {
             input,
             output: output.clone(),
             frames,
             gain_db,
             float_output: float,
+            feedback_guard: !no_guard,
         })
         .map(|r| {
             print!("{r}");
@@ -180,6 +225,16 @@ fn main() -> ExitCode {
             path_gain_db,
             level_db,
         } => run_simulate(delay_ms, frames, rate, noise_db, path_gain_db, level_db),
+        Cmd::Perf { seconds, repeats } => {
+            let opts = PerfOptions {
+                seconds: seconds.max(0.01),
+                repeats: repeats.max(1),
+                ..PerfOptions::default()
+            };
+            let results = perf::run(&opts);
+            print!("{}", perf::format(&opts, &results));
+            Ok(())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -225,8 +280,8 @@ fn run_simulate(
             res.delay_ms, res.delay_frames, res.confidence, r.error_frames, r.blocks
         ),
         s => println!(
-            "measured: {s:?} (confidence {:.1}, recorded peak {:.4})",
-            res.confidence, res.recorded_peak
+            "measured: {s:?} (confidence {:.1}, recorded peak {:.4}, reason {:?})",
+            res.confidence, res.recorded_peak, res.rejection
         ),
     }
     if r.passed() {

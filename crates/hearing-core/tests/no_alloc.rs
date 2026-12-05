@@ -90,26 +90,40 @@ fn process_never_allocates() {
     let mut fifo = vec![0.0f32; MAX]; // next-call loopback of output ch0
     let mut input = vec![0.0f32; MAX * IN];
     let mut output = vec![0.0f32; MAX * OUT];
+    let mut big = vec![0.0f32; (MAX + 1) * OUT];
     let bad_input = vec![f32::NAN; MAX * IN];
     let sizes = [512usize, 1, 64, 300, 128, 7];
 
     control.set_passthrough_enabled(true);
+    control.set_master_gain_db(30.0);
     assert!(control.latency_start(1, 100.0, -6.0));
 
+    let mut tests_finished = 0;
     let mut blocks_in_test = 0;
-    let mut status = LatencyStatus::Running;
-    for round in 0..400 {
+    for round in 0..2000 {
         let n = sizes[round % sizes.len()];
+        // Alternate phases: latency tests (started, cancelled, restarted), and
+        // passthrough on with a loud tone on channel 0 so the limiter rides
+        // hard and the feedback guard trips. Channel 1: output loopback.
+        let loud = (round / 300) % 2 == 1;
         for f in 0..n {
-            input[f * IN] = 0.01;
+            input[f * IN] = if loud {
+                0.8 * ((round * 512 + f) as f32 * 0.05).sin()
+            } else {
+                0.01
+            };
             input[f * IN + 1] = fifo[f];
         }
         let (a, fr, _) = count(|| {
             engine.process(Some(&input[..n * IN]), &mut output[..n * OUT], n);
             // Edge cases on the same path must not allocate either.
-            if round % 50 == 0 {
-                engine.process(None, &mut output[..n * OUT], n);
-                engine.process(Some(&bad_input[..n * IN]), &mut output[..n * OUT], n);
+            match round % 97 {
+                10 => engine.process(None, &mut output[..n * OUT], n),
+                20 => engine.process(Some(&bad_input[..n * IN]), &mut output[..n * OUT], n),
+                30 => engine.process(None, &mut big, MAX + 1), // oversize
+                40 => engine.snap_to_targets(),
+                50 => engine.process(Some(&input[..IN]), &mut output[..n * OUT], n), // short
+                _ => {}
             }
         });
         assert_eq!(
@@ -120,19 +134,42 @@ fn process_never_allocates() {
         for f in 0..n {
             fifo[f] = output[f * OUT];
         }
-        // Setters are wait-free atomics; poll may allocate (it is not RT).
-        control.set_master_gain_db(-20.0 + (round % 10) as f32);
-        if status == LatencyStatus::Running {
-            blocks_in_test += 1;
-            status = control.latency_poll().status;
+        // Setters are wait-free atomics and must not allocate either; poll
+        // may allocate (it is not real-time), so it is outside `count`.
+        let (a, fr, _) = count(|| {
+            control.set_master_gain_db(20.0 + (round % 10) as f32);
+            control.set_input_muted(0, round % 50 == 0);
+            control.set_feedback_guard(true, 12.0, 20.0 + (round % 3) as f32 * 40.0);
+            control.set_limiter_ceiling_db(-1.0 - (round % 2) as f32);
+            if round % 40 == 0 {
+                control.set_passthrough_enabled(true);
+            }
+            let _ = control.meters();
+        });
+        assert_eq!((a, fr), (0, 0), "setters allocated in round {round}");
+        let r = control.latency_poll();
+        if loud {
+            control.latency_cancel();
+            continue;
+        }
+        match r.status {
+            LatencyStatus::Running => {
+                blocks_in_test += 1;
+                if round % 13 == 0 {
+                    control.latency_cancel();
+                    assert!(control.latency_start(1, 50.0, -6.0));
+                }
+            }
+            _ => {
+                if r.status != LatencyStatus::Idle {
+                    tests_finished += 1;
+                }
+                assert!(control.latency_start(1, 50.0 + (round % 4) as f32 * 30.0, -6.0));
+            }
         }
     }
-    assert!(blocks_in_test > 10, "test should span many blocks");
-    // The fifo is not a FIFO of >= max block here, so only check it finished.
-    assert_ne!(status, LatencyStatus::Running);
-
-    // Oversized blocks (silence path) too.
-    let mut big = vec![0.0f32; (MAX + 1) * OUT];
-    let (a, f, _) = count(|| engine.process(None, &mut big, MAX + 1));
-    assert_eq!((a, f), (0, 0));
+    assert!(blocks_in_test > 100, "tests should span many blocks");
+    assert!(tests_finished > 5, "only {tests_finished} tests finished");
+    let m = control.meters();
+    assert!(m.feedback_trips > 0, "the guard never tripped: {m:?}");
 }

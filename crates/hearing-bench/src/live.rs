@@ -960,12 +960,31 @@ impl LiveSession {
 // passthrough
 // ---------------------------------------------------------------------------
 
+/// Feedback guard settings (see `Control::set_feedback_guard`).
+#[derive(Debug, Clone, Copy)]
+pub struct GuardOptions {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub hold_ms: f32,
+}
+
+impl Default for GuardOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_db: hearing_core::DEFAULT_GUARD_THRESHOLD_DB,
+            hold_ms: hearing_core::DEFAULT_GUARD_HOLD_MS,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PassthroughOptions {
     pub live: LiveOptions,
     pub gain_db: f32,
     pub seconds: Option<f64>,
     pub allow_speakers: bool,
+    pub guard: GuardOptions,
 }
 
 const SPEAKER_WARNING: &str = "\
@@ -996,12 +1015,20 @@ pub fn run_passthrough(opts: &PassthroughOptions) -> Result<(), String> {
     let s = LiveSession::start(&opts.live)?;
     s.describe();
     s.control.set_master_gain_db(opts.gain_db);
+    let g = opts.guard;
+    s.control
+        .set_feedback_guard(g.enabled, g.threshold_db, g.hold_ms);
     s.warm_up(Duration::from_millis(300))?;
     let base = s.stats.counters();
     s.control.set_passthrough_enabled(true);
     println!(
-        "passthrough ON, master gain {} dB, limiter on. {}",
+        "passthrough ON (fades in over ~150 ms), master gain {} dB, limiter on, feedback guard {}. {}",
         opts.gain_db,
+        if g.enabled {
+            format!("on ({} dB for {} ms)", g.threshold_db, g.hold_ms)
+        } else {
+            "OFF".to_string()
+        },
         match opts.seconds {
             Some(t) => format!("Running for {t} s (or press Enter to stop)."),
             None => "Press Enter to stop.".into(),
@@ -1031,16 +1058,30 @@ pub fn run_passthrough(opts: &PassthroughOptions) -> Result<(), String> {
             })
             .collect();
         println!(
-            "in: {} | out pk {} | lim -{:4.1} dB | ring {:>4}..{:<4} | xrun u{} o{} t{}",
+            "in: {} | out pk {} | lim -{:4.1} dB | pt {} | ring {:>4}..{:<4} | xrun u{} o{} t{}",
             ins.join(" | "),
             fmt_db(m.output_peak),
             m.limiter_reduction_db,
+            if m.passthrough_enabled { "on " } else { "OFF" },
             fill.min.min(fill.max),
             fill.max,
             c.underrun_events,
             c.overrun_events,
             c.trim_events
         );
+        if !m.passthrough_enabled {
+            if m.feedback_trips > 0 {
+                println!(
+                    "!! FEEDBACK GUARD TRIPPED: the limiter was driven hard for {} ms (howl, or \
+                     output on a speaker). Passthrough is off; stopping. Lower --gain-db or move \
+                     the earpiece away from the mic.",
+                    g.hold_ms
+                );
+            } else {
+                println!("!! passthrough was switched off by the engine; stopping.");
+            }
+            break;
+        }
         let timed_out = opts
             .seconds
             .is_some_and(|t| t0.elapsed().as_secs_f64() >= t);
@@ -1127,7 +1168,13 @@ pub fn run_latency(opts: &LatencyOptions) -> Result<Vec<LatencyRun>, String> {
     }
     s.warm_up(Duration::from_millis(500))?;
     let sr = s.rate();
-    let timeout = Duration::from_secs_f64(opts.max_delay_ms as f64 / 1000.0 + 3.0);
+    // The test itself (fade-out + chirp + window + margin), plus slack for the
+    // audio thread picking it up and our polling.
+    let timeout = s
+        .control
+        .latency_test_duration(opts.max_delay_ms)
+        .unwrap_or(Duration::from_secs(2))
+        + Duration::from_secs(2);
     let mut runs = Vec::new();
     let mut any_nonzero = false;
     println!();
@@ -1262,10 +1309,20 @@ fn print_run(i: usize, r: &LatencyRun, sr: f64) {
         LatencyStatus::NoSignal => println!(
             "#{i}: NO SIGNAL  confidence {:.1}  rec peak {peak} dBFS{}  {fill}{glitch}",
             res.confidence,
-            if res.recorded_peak == 0.0 {
-                "  (input was digital silence: mic permission?)"
-            } else {
-                "  (chirp not found: raise --level-db or the speaker volume, or move closer)"
+            match res.rejection {
+                _ if res.recorded_peak == 0.0 => {
+                    "  (input was digital silence: mic permission?)"
+                }
+                Some(hearing_core::Rejection::BeyondWindow) => {
+                    "  (arrival beyond the search window: raise --max-delay-ms)"
+                }
+                Some(hearing_core::Rejection::Inconsistent) => {
+                    "  (a click/tap/noise burst, not the chirp: keep still and quiet, retry)"
+                }
+                Some(hearing_core::Rejection::Disturbed) => {
+                    "  (audio was disturbed during the test: retry)"
+                }
+                _ => "  (chirp not found: raise --level-db or the speaker volume, or move closer)",
             }
         ),
         other => println!("#{i}: unexpected status {other:?}"),

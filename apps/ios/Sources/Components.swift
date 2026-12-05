@@ -105,3 +105,7 @@ struct Callout: View {
 func formatMs(_ ms: Double, decimals: Int = 1) -> String {
     String(format: "%.\(decimals)f ms", ms)
 }
+
+func formatDbfs(_ db: Float) -> String {
+    String(format: "%.0f dBFS", db)
+}

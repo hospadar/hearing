@@ -81,6 +81,14 @@ impl Limiter {
         1.0 - self.reduction
     }
 
+    /// Current gain reduction as `1 - gain` (0 = none). The feedback guard
+    /// compares this against a precomputed threshold, avoiding a log per
+    /// sample.
+    #[inline]
+    pub fn reduction(&self) -> f32 {
+        self.reduction
+    }
+
     /// Return the smallest gain applied since the previous call and reset the
     /// tracker to the current gain.
     pub fn take_min_gain(&mut self) -> f32 {

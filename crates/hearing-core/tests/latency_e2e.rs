@@ -6,9 +6,10 @@
 //! and pushes its output, so the sample handed to `output` at frame index `k`
 //! comes back at input frame index `k + L`: the true delay is exactly `L`
 //! frames, whatever the block sizes. `L = B` with a constant block size `B` is
-//! the "output fed back as the next call's input" case.
+//! the "output fed back as the next call's input" case. An optional
+//! windowed-sinc fractional delay in the path adds a known non-integer part.
 
-use hearing_core::{Control, Engine, EngineConfig, LatencyResult, LatencyStatus};
+use hearing_core::{Control, Engine, EngineConfig, LatencyResult, LatencyStatus, Rejection};
 use std::collections::VecDeque;
 
 const SR: f64 = 48_000.0;
@@ -36,6 +37,9 @@ struct Loop {
     path_gain: f32,
     /// Uniform noise amplitude added on the recorded channel.
     noise: f32,
+    /// Fractional-delay FIR in the loop path (empty = none) and its history.
+    fir: Vec<f32>,
+    hist: VecDeque<f32>,
     input: Vec<f32>,
     output: Vec<f32>,
 }
@@ -56,6 +60,8 @@ impl Loop {
             rng: Rng(0xdead_beef_1234_5678),
             path_gain: 1.0,
             noise: 0.0,
+            fir: Vec::new(),
+            hist: VecDeque::new(),
             input: vec![0.0; max_frames * IN],
             output: vec![0.0; max_frames * OUT],
         }
@@ -72,8 +78,39 @@ impl Loop {
         self.engine
             .process(Some(&self.input[..n * IN]), &mut self.output[..n * OUT], n);
         for f in 0..n {
-            self.fifo.push_back(self.output[f * OUT]);
+            let y = self.output[f * OUT];
+            let y = if self.fir.is_empty() {
+                y
+            } else {
+                self.hist.pop_back();
+                self.hist.push_front(y);
+                self.fir.iter().zip(&self.hist).map(|(h, x)| h * x).sum()
+            };
+            self.fifo.push_back(y);
         }
+    }
+
+    /// Put a windowed-sinc fractional delay of `centre + frac` frames in the
+    /// path (`centre` = 23 for 48 taps).
+    fn with_fractional_delay(mut self, frac: f64) -> Self {
+        let taps = 48;
+        let centre = (taps / 2 - 1) as f64;
+        self.fir = (0..taps)
+            .map(|k| {
+                let x = k as f64 - centre - frac;
+                let sinc = if x.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                };
+                // Blackman window centred on the fractional position.
+                let w = 2.0 * std::f64::consts::PI * (k as f64 - frac + 0.5) / taps as f64;
+                let win = 0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
+                (sinc * win) as f32
+            })
+            .collect();
+        self.hist = std::iter::repeat(0.0).take(taps).collect();
+        self
     }
 
     /// Run blocks (cycling through `sizes`) until the test finishes.
@@ -91,9 +128,13 @@ impl Loop {
 }
 
 fn assert_delay(r: &LatencyResult, truth: usize, what: &str) {
+    assert_delay_f(r, truth as f64, 0.05, what)
+}
+
+fn assert_delay_f(r: &LatencyResult, truth: f64, tol: f64, what: &str) {
     assert_eq!(r.status, LatencyStatus::Done, "{what}: {r:?}");
     assert!(
-        (r.delay_frames - truth as f64).abs() < 0.5,
+        (r.delay_frames - truth).abs() < tol,
         "{what}: reported {} frames, true delay {truth}: {r:?}",
         r.delay_frames
     );
@@ -230,37 +271,199 @@ fn oversized_block_during_test_is_no_signal() {
 }
 
 #[test]
-fn passthrough_suppressed_during_test_and_restored() {
+fn fractional_and_noisy_delays() {
+    for (i, frac) in [0.0, 0.25, 0.5, 0.731].into_iter().enumerate() {
+        let fifo = 256 + 1000 * i;
+        let truth = fifo as f64 + 23.0 + frac;
+        let mut l = Loop::new(256, fifo).with_fractional_delay(frac);
+        let r = l.measure(&[256], 200.0, -12.0);
+        assert_delay_f(&r, truth, 0.05, &format!("fractional {frac}"));
+        // Noisy (-34 dBFS uniform noise vs a -12 dBFS chirp) and attenuated.
+        let mut l = Loop::new(256, fifo).with_fractional_delay(frac);
+        l.path_gain = 0.3;
+        l.noise = 0.02;
+        let r = l.measure(&[256, 100, 37], 200.0, -12.0);
+        assert_delay_f(&r, truth, 0.15, &format!("fractional {frac}, noisy"));
+    }
+}
+
+#[test]
+fn null_input_during_capture_is_no_signal() {
+    // hearing.h (QA S7): a NULL input block during the test ends it with
+    // NO_SIGNAL rather than recording zeros.
+    for at in [0usize, 3, 15] {
+        let mut l = Loop::new(256, 256);
+        assert!(l.control.latency_start(REC_CH, 100.0, -6.0));
+        for _ in 0..at {
+            l.block(256);
+        }
+        let mut out = vec![0.0f32; 256 * OUT];
+        l.engine.process(None, &mut out, 256);
+        // Finished at once (NULL block during pre-roll or capture).
+        let r = l.control.latency_poll();
+        assert_eq!(r.status, LatencyStatus::NoSignal, "at {at}: {r:?}");
+        assert_eq!(r.rejection, Some(Rejection::Disturbed));
+        // And the next test works.
+        let r = l.measure(&[256], 100.0, -6.0);
+        assert_delay(&r, 256, "after NULL");
+    }
+}
+
+#[test]
+fn latency_test_duration_is_reported() {
+    for (max_ms, block) in [(50.0f32, 64usize), (500.0, 256), (2000.0, 480), (1e9, 128)] {
+        let mut l = Loop::new(block, block);
+        let frames = l.control.latency_test_frames(max_ms).unwrap();
+        let dur = l.control.latency_test_duration(max_ms).unwrap();
+        assert!((dur.as_secs_f64() - frames as f64 / SR).abs() < 1e-6);
+        assert!(l.control.latency_start(REC_CH, max_ms, -6.0));
+        let mut ran = 0;
+        while l.control.latency_poll().status == LatencyStatus::Running {
+            l.block(block);
+            ran += block;
+            assert!(
+                ran <= frames + block,
+                "{max_ms} ms: still running after {ran}"
+            );
+        }
+        assert!(
+            ran >= frames,
+            "{max_ms} ms: finished after {ran} < {frames}"
+        );
+    }
+    let l = Loop::new(64, 64);
+    assert!(l.control.latency_test_frames(f32::NAN).is_none());
+}
+
+/// Output frames of the engine (channel 0) while feeding constant `dc` on
+/// input channel 0 and silence on the recorded channel.
+fn run_open_loop(l: &mut Loop, dc: f32, blocks: usize) -> Vec<f32> {
+    let input: Vec<f32> = (0..256).flat_map(|_| [dc, 0.0f32]).collect();
+    let mut out = vec![0.0f32; 256 * OUT];
+    let mut y = Vec::new();
+    for _ in 0..blocks {
+        l.engine.process(Some(&input), &mut out, 256);
+        y.extend(out.chunks(OUT).map(|f| f[0]));
+    }
+    y
+}
+
+#[test]
+fn latency_test_disables_passthrough_for_good() {
+    // QA C1: passthrough used to come back on when the test ended (howl with
+    // the earbud held on the mic). Now it stays off however the test ends.
+    for ending in ["done", "no signal", "cancel", "cancel before audio"] {
+        let mut l = Loop::new(256, 256);
+        l.control.set_passthrough_enabled(true);
+        l.control.set_master_gain_db(0.0);
+        l.control.set_limiter_ceiling_db(0.0);
+        let y = run_open_loop(&mut l, 0.25, 60);
+        assert!((y.last().unwrap() - 0.25).abs() < 1e-6);
+        assert!(l.control.meters().passthrough_enabled);
+
+        if ending == "cancel before audio" {
+            assert!(l.control.latency_start(REC_CH, 50.0, -6.0));
+            assert!(!l.control.meters().passthrough_enabled);
+            l.control.latency_cancel();
+        } else if ending == "cancel" {
+            assert!(l.control.latency_start(REC_CH, 50.0, -6.0));
+            run_open_loop(&mut l, 0.25, 5);
+            l.control.latency_cancel();
+        } else {
+            if ending == "no signal" {
+                l.path_gain = 0.0;
+            }
+            let r = l.measure(&[256], 50.0, -6.0);
+            let want = if ending == "done" {
+                LatencyStatus::Done
+            } else {
+                LatencyStatus::NoSignal
+            };
+            assert_eq!(r.status, want, "{ending}: {r:?}");
+        }
+        assert!(!l.control.meters().passthrough_enabled, "{ending}");
+        // (If no audio ran during the test, the 5 ms fade-out happens now.)
+        let y = run_open_loop(&mut l, 0.25, 100);
+        assert!(y[..240].windows(2).all(|w| w[1] <= w[0]), "{ending}");
+        assert!(
+            y[240..].iter().all(|&v| v == 0.0),
+            "{ending}: passthrough came back"
+        );
+        assert!(!l.control.meters().passthrough_enabled, "{ending}");
+        // An explicit enable brings it back (slowly).
+        l.control.set_passthrough_enabled(true);
+        assert!(l.control.meters().passthrough_enabled);
+        let y = run_open_loop(&mut l, 0.25, 60);
+        assert!(
+            y[..2400].iter().all(|v| v.abs() < 0.125),
+            "{ending}: fast return"
+        );
+        assert!((y.last().unwrap() - 0.25).abs() < 1e-6, "{ending}");
+    }
+}
+
+#[test]
+fn enable_during_a_test_is_ignored() {
+    let mut l = Loop::new(256, 256);
+    l.control.set_passthrough_enabled(true);
+    assert!(l.control.latency_start(REC_CH, 100.0, -6.0));
+    // Before the audio thread has even picked the test up, and during it.
+    l.control.set_passthrough_enabled(true);
+    assert!(!l.control.meters().passthrough_enabled);
+    for _ in 0..5 {
+        l.block(256);
+        l.control.set_passthrough_enabled(true);
+        assert!(!l.control.meters().passthrough_enabled);
+    }
+    // Captured but not yet polled: still a test in flight.
+    let mut r = l.control.latency_poll();
+    while r.status == LatencyStatus::Running {
+        l.block(256);
+        l.control.set_passthrough_enabled(true);
+        r = l.control.latency_poll();
+    }
+    assert_delay(&r, 256, "enable attempts during the test");
+    assert!(!l.control.meters().passthrough_enabled);
+    // After the result has been collected, an enable works.
+    l.control.set_passthrough_enabled(true);
+    assert!(l.control.meters().passthrough_enabled);
+}
+
+#[test]
+fn passthrough_fades_out_before_the_chirp() {
+    // QA L3: the chirp started while passthrough was still fading (peak
+    // 0.82). Now the chirp starts only once the fade-out (5 ms) is complete,
+    // and from then on the output is exactly the chirp.
     let mut l = Loop::new(256, 256);
     l.path_gain = 0.0; // open loop so the output is just what we play
     l.control.set_passthrough_enabled(true);
     l.control.set_master_gain_db(0.0);
     l.control.set_limiter_ceiling_db(0.0);
-    // Constant 0.25 on channel 0 via a custom input: use the engine directly.
-    let input: Vec<f32> = (0..256).flat_map(|_| [0.25f32, 0.0]).collect();
-    let mut out = vec![0.0f32; 256 * OUT];
-    for _ in 0..4 {
-        l.engine.process(Some(&input), &mut out, 256);
-    }
-    assert!((out[0] - 0.25).abs() < 1e-6);
+    let y = run_open_loop(&mut l, 0.4, 60);
+    assert!((y.last().unwrap() - 0.4).abs() < 1e-6);
+    let level = 10f32.powf(-6.0 / 20.0);
     assert!(l.control.latency_start(REC_CH, 50.0, -6.0));
-    // Run until the chirp has finished (80 ms) but recording continues.
-    for _ in 0..20 {
-        l.engine.process(Some(&input), &mut out, 256);
-    }
-    // 20 blocks = 5120 frames > chirp (3840): output is silent (no passthrough).
+    let y = run_open_loop(&mut l, 0.4, 30);
+    let pre_roll = 240; // 5 ms
+    let chirp = hearing_core::ChirpParams::for_sample_rate(SR).generate();
+    // Fade: monotonically down from 0.4 to exactly 0 at the end of the
+    // pre-roll, no chirp yet.
     assert!(
-        out.iter().all(|&y| y == 0.0),
-        "passthrough leaked during test"
+        y[..pre_roll].windows(2).all(|w| w[1] <= w[0]),
+        "fade not monotonic"
     );
-    let mut status = LatencyStatus::Running;
-    for _ in 0..20 {
-        l.engine.process(Some(&input), &mut out, 256);
-        status = l.control.latency_poll().status;
-    }
-    assert_eq!(status, LatencyStatus::NoSignal);
     assert!(
-        (out[out.len() - 2] - 0.25).abs() < 1e-6,
-        "passthrough not restored"
+        y[0] > 0.39 && y[pre_roll - 1] == 0.0,
+        "{} {}",
+        y[0],
+        y[pre_roll - 1]
     );
+    // Chirp alone, sample-exact, then silence.
+    for (j, &c) in chirp.iter().enumerate() {
+        assert_eq!(y[pre_roll + j], c * level, "chirp sample {j}");
+    }
+    assert!(y[pre_roll + chirp.len()..].iter().all(|&v| v == 0.0));
+    let peak = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // Never the sum of both (QA saw 0.82).
+    assert!(peak <= level.max(0.4) + 1e-6, "peak {peak}");
 }

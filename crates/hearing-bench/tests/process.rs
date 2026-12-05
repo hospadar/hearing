@@ -56,6 +56,7 @@ fn round_trip(float: bool, frames_per_block: usize, len: usize) {
         frames: frames_per_block,
         gain_db: 0.0,
         float_output: false,
+        feedback_guard: true,
     })
     .unwrap();
     assert_eq!(report.frames, len);
@@ -110,6 +111,7 @@ fn gain_is_applied() {
         frames: 128,
         gain_db: -6.0,
         float_output: false,
+        feedback_guard: true,
     })
     .unwrap();
     let y = read_wav(&out).unwrap().samples;
@@ -135,6 +137,7 @@ fn stereo_keeps_shape_and_loud_input_is_limited() {
         frames: 256,
         gain_db: 0.0,
         float_output: false,
+        feedback_guard: true,
     })
     .unwrap();
     let y = read_wav(&out).unwrap();
@@ -145,6 +148,41 @@ fn stereo_keeps_shape_and_loud_input_is_limited() {
 }
 
 #[test]
+fn feedback_guard_trips_offline_unless_disabled() {
+    // A 1 s full-scale tone at +20 dB drives the limiter ~20 dB: with the
+    // guard on (default, as on a device) the output goes silent after the
+    // hold time; with it off the whole file is limited but present.
+    let sr = 48_000u32;
+    let x: Vec<f32> = (0..48_000)
+        .map(|n| 0.9 * (2.0 * std::f32::consts::PI * 300.0 * n as f32 / sr as f32).sin())
+        .collect();
+    let inp = tmp("guard_in.wav");
+    write_wav(&inp, spec(sr, 1, true), &x).unwrap();
+    for guard in [true, false] {
+        let out = tmp(&format!("guard_out_{guard}.wav"));
+        let report = process_file(&ProcessOptions {
+            input: inp.clone(),
+            output: out.clone(),
+            frames: 128,
+            gain_db: 20.0,
+            float_output: false,
+            feedback_guard: guard,
+        })
+        .unwrap();
+        let y = read_wav(&out).unwrap().samples;
+        let tail_peak = y[40_000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let summary = report.stage_summaries.join(" ");
+        if guard {
+            assert!(summary.contains("FEEDBACK GUARD TRIPPED"), "{summary}");
+            assert_eq!(tail_peak, 0.0);
+        } else {
+            assert!(summary.contains("no trip"), "{summary}");
+            assert!(tail_peak > 0.8);
+        }
+    }
+}
+
+#[test]
 fn missing_file_is_a_clear_error() {
     let e = process_file(&ProcessOptions {
         input: tmp("does_not_exist.wav"),
@@ -152,6 +190,7 @@ fn missing_file_is_a_clear_error() {
         frames: 128,
         gain_db: 0.0,
         float_output: false,
+        feedback_guard: true,
     })
     .unwrap_err();
     assert!(e.contains("cannot open"), "{e}");

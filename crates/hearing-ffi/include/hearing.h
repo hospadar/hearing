@@ -40,7 +40,10 @@ typedef struct HcEngine HcEngine;
  * Returns NULL on invalid arguments.
  *
  * Initial state: passthrough DISABLED (output is silence), all input gains 0 dB,
- * no channel muted, master gain -20 dB, limiter ceiling -1 dBFS.
+ * no channel muted, master gain -20 dB, limiter ceiling -1 dBFS, feedback guard
+ * enabled with its default settings.
+ *
+ * Valid ranges: sample_rate 8000..384000, max_frames 1..65536.
  */
 HcEngine *hc_engine_new(double sample_rate,
                         uint32_t in_channels,
@@ -58,8 +61,20 @@ void hc_engine_free(HcEngine *engine);
  *
  * Signal path: per-input-channel gain/mute -> sum of unmuted channels to mono
  * -> master gain -> limiter -> the same mono signal written to every output
- * channel. While a latency test is running the passthrough is replaced by the
- * test signal (see below).
+ * channel. While a latency test is running the output carries only the test
+ * signal (see below).
+ *
+ * `input` and `output` may point to the same memory. A block with
+ * frames > max_frames also fails any latency test in progress.
+ *
+ * Loudness safety. This engine drives the ears of a person with hearing loss
+ * at high gain, so every way the output can get louder is slow and every way
+ * it can get quieter is fast:
+ *   - Gain increases (passthrough turning on, input/master gain raised, mute
+ *     released) ramp smoothly in dB over roughly 100-200 ms. Decreases
+ *     (passthrough off, gain lowered, mute) take a few milliseconds.
+ *   - Nothing ever re-enables passthrough except hc_set_passthrough_enabled(true).
+ *     A latency test, the feedback guard and an oversize block may turn it off.
  */
 void hc_engine_process(HcEngine *engine,
                        const float *input,
@@ -74,6 +89,22 @@ void hc_set_input_muted(HcEngine *engine, uint32_t channel, bool muted);
 void hc_set_master_gain_db(HcEngine *engine, float gain_db);                    /* clamped to [-60, +30] */
 void hc_set_limiter_ceiling_db(HcEngine *engine, float ceiling_dbfs);           /* clamped to [-40, 0]  */
 
+/* Setters ignore NaN values and out-of-range channel numbers. */
+
+/*
+ * Feedback guard. Acoustic feedback (howl) or a wrong output route (e.g. audio
+ * suddenly coming out of the phone's own speaker) shows up as the limiter being
+ * driven hard and continuously. When the limiter's gain reduction stays above
+ * `threshold_db` for `hold_ms` without interruption, the engine ramps
+ * passthrough off, leaves it DISABLED (as if hc_set_passthrough_enabled(false)
+ * had been called) and increments HcMeters.feedback_trips. The application
+ * decides whether and when to enable passthrough again.
+ *   threshold_db  clamped to [3, 40];   default 12
+ *   hold_ms       clamped to [20, 2000]; default 250
+ * The guard does not act on the latency test signal.
+ */
+void hc_set_feedback_guard(HcEngine *engine, bool enabled, float threshold_db, float hold_ms);
+
 /* ---- meters ------------------------------------------------------------- */
 
 typedef struct HcMeters {
@@ -86,9 +117,17 @@ typedef struct HcMeters {
     float limiter_reduction_db;
     /* Total frames processed since the engine was created. */
     uint64_t frames_processed;
+    /* 1 if passthrough is currently enabled, else 0. The engine can turn it off
+     * by itself (latency test, feedback guard), so the UI must read this back
+     * rather than assume its own last request is still in force. */
+    uint32_t passthrough_enabled;
+    /* Number of times the feedback guard has tripped since the engine was created. */
+    uint32_t feedback_trips;
 } HcMeters;
 
-/* Reads and resets the "since previous call" accumulators. Single reader only. */
+/* Reads and resets the "since previous call" accumulators. Single reader only.
+ * If no audio was processed since the previous call, the peak/RMS/reduction
+ * fields are 0 (old values are never reported twice). */
 void hc_get_meters(HcEngine *engine, HcMeters *out);
 
 /* ---- latency test -------------------------------------------------------
@@ -119,7 +158,12 @@ typedef struct HcLatencyResult {
     double delay_frames;
     double delay_ms;
     /* Detection quality: correlation peak divided by the RMS of the rest of
-     * the correlation. Values below ~8 should be treated as unreliable. */
+     * the correlation. A DONE result has additionally passed consistency checks
+     * (the test signal's sub-parts agree on the delay, and the delay is not at
+     * the edge of the search window), so clicks, taps and delays longer than
+     * the window yield HC_LATENCY_NO_SIGNAL rather than a confident wrong
+     * answer. When several arrivals are present (echoes), the delay of the
+     * earliest strong arrival is reported. */
     float confidence;
     /* Linear peak level of the recorded input during the test. */
     float recorded_peak;
@@ -130,8 +174,18 @@ typedef struct HcLatencyResult {
  *   input_channel   which input channel to record (0-based)
  *   max_delay_ms    longest delay to search for, clamped to [50, 2000]
  *   level_dbfs      peak level of the test signal, clamped to [-60, -6]
- * Returns false if a test is already running or arguments are invalid.
- * Passthrough is suppressed for the duration of the test and restored after.
+ * Returns false if a test is already running (including a finished capture
+ * that has not been polled yet) or arguments are invalid (bad channel, NaN).
+ *
+ * Starting a test DISABLES passthrough and it stays disabled afterwards: the
+ * test is normally run with the earphone held against the microphone, where
+ * live passthrough would howl. The existing passthrough signal is faded out
+ * before the test signal begins. The test signal bypasses master gain, so
+ * `level_dbfs` is the level sent to the output device; callers should start
+ * low (about -36 dBFS) and step up only if the result is NO_SIGNAL.
+ *
+ * If `input` is NULL for any block during the capture, the test ends with
+ * HC_LATENCY_NO_SIGNAL.
  */
 bool hc_latency_start(HcEngine *engine,
                       uint32_t input_channel,

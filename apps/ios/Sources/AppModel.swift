@@ -31,6 +31,8 @@ struct LatencyRecord: Identifiable, Equatable {
     let bufferFrames: Int
     let osInputLatencyMs: Double
     let osOutputLatencyMs: Double
+    /// Peak level of the test signal sent to the output (it bypasses master gain).
+    let levelDbfs: Float
     let status: Status
     let delayMs: Double?
     let confidence: Float?
@@ -53,18 +55,46 @@ struct BatchSummary: Equatable {
 
 enum LatencyPhase: Equatable {
     case idle
-    case running(run: Int, of: Int)
+    case running(run: Int, of: Int, levelDbfs: Float)
+}
+
+/// Bluetooth / USB outputs waiting for the user to confirm they are worn on the
+/// ears (QA S2).
+struct EarDeviceConfirmation: Identifiable, Equatable {
+    let id = UUID()
+    let ports: [PortInfo]
+    var names: String { ports.map { "\($0.name) (\($0.typeLabel))" }.joined(separator: ", ") }
 }
 
 /// App state and the control side of the audio pipeline. Everything that talks
-/// to the Rust engine (other than the render callback) runs here, on the main
-/// actor, which serialises those calls as hearing.h requires.
+/// to the Rust engine runs here, on the main actor, except the render callback
+/// (AudioIO) and the synchronous route guard (RouteLossGuard, through
+/// EngineHandle).
+///
+/// Passthrough has a single source of truth: the engine. `passthroughOn` mirrors
+/// `HcMeters.passthrough_enabled` from the meter poll, because the engine turns
+/// passthrough off by itself (latency test, feedback guard, oversize block) and
+/// the route guard turns it off from another thread. The app only ever turns it
+/// ON in `setPassthrough(true)`, i.e. from a user tap.
 @MainActor
 final class AppModel: ObservableObject {
     nonisolated static let floorDb: Float = -90
     nonisolated static let minConfidence: Float = 8
     nonisolated static let bufferChoices = [64, 128, 256, 512]
     nonisolated static let engineDefaultMasterGainDb: Float = -20  // hearing.h initial state
+
+    // Latency test level (QA M4): the chirp bypasses master gain, so start quiet.
+    nonisolated static let latencyStartLevelDbfs: Float = -36
+    nonisolated static let latencyMaxLevelDbfs: Float = -12
+    nonisolated static let latencyLevelStepDb: Float = 6
+
+    // Feedback guard defaults and ranges (hearing.h).
+    nonisolated static let feedbackDefaultThresholdDb: Float = 12
+    nonisolated static let feedbackDefaultHoldMs: Float = 250
+    nonisolated static let feedbackThresholdRange: ClosedRange<Float> = 3...40
+    nonisolated static let feedbackHoldRange: ClosedRange<Float> = 20...2000
+
+    private static let confirmedDevicesKey = "confirmedEarDeviceUIDs"
 
     let session = AudioSession()
     private let io = AudioIO()
@@ -76,10 +106,23 @@ final class AppModel: ObservableObject {
     @Published private(set) var bufferFrames = 128
 
     // Controls
+    /// Mirrors the engine (HcMeters.passthrough_enabled), see the type comment.
     @Published private(set) var passthroughOn = false
+    /// Why passthrough is off or was refused, in plain words.
     @Published private(set) var passthroughNotice: String?
+    @Published private(set) var pendingConfirmation: EarDeviceConfirmation?
     @Published private(set) var channels: [ChannelControl] = []
     @Published private(set) var masterGainDb = AppModel.engineDefaultMasterGainDb
+    /// Shown after master gain was reset because the output device changed (QA S5).
+    @Published private(set) var gainNotice: String?
+
+    // Safety
+    @Published private(set) var feedbackGuardEnabled = true
+    @Published private(set) var feedbackThresholdDb = AppModel.feedbackDefaultThresholdDb
+    @Published private(set) var feedbackHoldMs = AppModel.feedbackDefaultHoldMs
+    /// Feedback-guard trips since launch, summed over engine rebuilds.
+    @Published private(set) var feedbackTrips = 0
+    @Published private(set) var confirmedDeviceCount = 0
 
     // Meters
     @Published private(set) var inputMeters: [ChannelMeter] = []
@@ -89,8 +132,8 @@ final class AppModel: ObservableObject {
     // Latency test
     @Published var latencyChannel = 0
     @Published var latencyWindowMs: Float = 1000
-    @Published var latencyLevelDbfs: Float = -12
     @Published private(set) var latencyPhase = LatencyPhase.idle
+    @Published private(set) var latencyNotice: String?
     @Published private(set) var lastResult: LatencyRecord?
     @Published private(set) var lastBatch: BatchSummary?
     @Published private(set) var log: [LatencyRecord] = []
@@ -102,17 +145,47 @@ final class AppModel: ObservableObject {
     private var batchCounter = 0
     private var wasRunningBeforeInterruption = false
     private var sessionChangeForwarder: AnyCancellable?
+    private var routeGuardObserver: NSObjectProtocol?
+
+    /// Passthrough state as last read from the engine (not the optimistic value
+    /// set by a tap), to detect the engine switching it off.
+    private var enginePassthroughSeen = false
+    /// HcMeters.feedback_trips last seen for the current engine (reset on rebuild).
+    private var engineTripsSeen: UInt32 = 0
+    private var routeGuardSeen: UInt64 = 0
+    /// Output port UIDs of the last known route, to reset gain when they change.
+    private var lastOutputUIDs: [String]?
+    private var confirmedUIDs: Set<String>
+
+    private static let feedbackNotice =
+        "Turned off: feedback detected. Sound from the earbud or hearing aid was getting back into the microphone. Check the fit or lower the gain before turning it on again."
+    private static let routeNotice =
+        "Turned off: the audio device changed. Check the volume, then turn it on again."
+    private static let engineNotice =
+        "Turned off by the audio engine after an audio glitch (an oversized audio block). Turn it on again when ready."
 
     init() {
         coreVersion = String(cString: hc_version())
+        confirmedUIDs = Set(UserDefaults.standard.stringArray(forKey: Self.confirmedDevicesKey) ?? [])
+        confirmedDeviceCount = confirmedUIDs.count
         // Re-render views that read session.info when it changes.
         sessionChangeForwarder = session.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         session.onEvent = { [weak self] event in self?.handle(event) }
+        // QA S1: switch passthrough off synchronously on the notification's own
+        // thread when the route changes. Lives as long as the app.
+        routeGuardObserver = RouteLossGuard.install(handle: io.engineHandle)
+        routeGuardSeen = io.engineHandle.routeGuardFired
     }
 
     var latencyRunning: Bool { latencyPhase != .idle }
+
+    /// Display only: what OutputPolicy says about the cached route. The decision
+    /// itself is taken on the live route in setPassthrough.
+    var outputVerdict: OutputPolicy.Verdict {
+        OutputPolicy.evaluate(outputs: session.info.outputs, confirmedUIDs: confirmedUIDs)
+    }
 
     // MARK: - Start / stop
 
@@ -127,6 +200,8 @@ final class AppModel: ObservableObject {
         do {
             try session.configure(bufferFrames: bufferFrames)
             try session.activate()
+            // The output may have changed while audio was stopped (QA S5).
+            checkOutputDevice()
             try buildAudio()
             isRunning = true
             startMeterPolling()
@@ -139,7 +214,8 @@ final class AppModel: ObservableObject {
 
     func stop() {
         cancelLatencyTest()
-        setPassthroughOff(notice: nil)
+        switchPassthroughOff(because: nil)
+        pendingConfirmation = nil
         stopMeterPolling()
         io.stop()
         session.deactivate()
@@ -148,11 +224,12 @@ final class AppModel: ObservableObject {
     }
 
     /// (Re)creates the engine and audio unit for the session's actual format,
-    /// then re-applies the user's gain and mute settings. Passthrough is off in a
-    /// fresh engine.
+    /// then re-applies the user's settings. Passthrough is off in a fresh engine.
     private func buildAudio() throws {
         let info = session.info
         passthroughOn = false
+        enginePassthroughSeen = false
+        engineTripsSeen = 0
         try io.start(format: .init(
             sampleRate: info.sampleRate,
             inChannels: info.inputChannels,
@@ -176,25 +253,32 @@ final class AppModel: ObservableObject {
 
     private func handle(_ event: SessionEvent) {
         switch event {
-        case .routeChanged:
-            // Safety: any route change turns passthrough off until the user turns
-            // it back on (a new output may be far louder, or be the speaker).
-            cancelLatencyTest()
-            setPassthroughOff(notice: "The audio route changed, so passthrough was turned off. Check the volume, then turn it on again.")
-            guard isRunning else { return }
-            if io.format != desiredFormat {
-                do {
-                    try buildAudio()
-                } catch {
-                    failAudio("Could not rebuild audio for the new route: \(error)")
+        case .routeChanged(let change):
+            guard change.isRelevant else {
+                // The app's own category / preference change (QA S3): no device
+                // came or went, so a running test and passthrough are left alone.
+                // Only rebuild if the format really changed under us.
+                if isRunning, io.format != nil, io.format != desiredFormat {
+                    cancelLatencyTest(notice: "Latency test cancelled: the audio format changed.")
+                    switchPassthroughOff(because: "Turned off: the audio format changed. Turn it on again when ready.")
+                    rebuildAudio()
                 }
+                return
             }
+            // A device came or went (RouteLossGuard has already switched
+            // passthrough off on the notification's thread).
+            pendingConfirmation = nil
+            cancelLatencyTest(notice: "Latency test cancelled: the audio device changed.")
+            switchPassthroughOff(because: Self.routeNotice)
+            checkOutputDevice()
+            guard isRunning else { return }
+            if io.format != desiredFormat { rebuildAudio() }
 
         case .interruptionBegan:
             // iOS has already stopped our unit.
             wasRunningBeforeInterruption = isRunning
-            cancelLatencyTest()
-            setPassthroughOff(notice: "Audio was interrupted (e.g. a call), so passthrough was turned off.")
+            cancelLatencyTest(notice: "Latency test cancelled: audio was interrupted.")
+            switchPassthroughOff(because: "Turned off: audio was interrupted (for example by a call).")
 
         case .interruptionEnded(let shouldResume):
             guard wasRunningBeforeInterruption else { return }
@@ -205,6 +289,7 @@ final class AppModel: ObservableObject {
             }
             do {
                 try session.activate()
+                checkOutputDevice()
                 if io.format == desiredFormat {
                     try io.resume()
                 } else {
@@ -218,7 +303,8 @@ final class AppModel: ObservableObject {
             // Every audio object is dead. Tear down and rebuild from scratch.
             let wasRunning = isRunning
             cancelLatencyTest()
-            setPassthroughOff(notice: wasRunning ? "The system audio service restarted, so passthrough was turned off." : nil)
+            switchPassthroughOff(because: wasRunning ? "Turned off: the system audio service restarted." : nil)
+            pendingConfirmation = nil
             io.stop()
             isRunning = false
             stopMeterPolling()
@@ -229,40 +315,118 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func rebuildAudio() {
+        do {
+            try buildAudio()
+        } catch {
+            failAudio("Could not rebuild audio for the new route: \(error)")
+        }
+    }
+
     private func failAudio(_ message: String) {
         stop()
         errorMessage = message
     }
 
-    // MARK: - Controls
+    /// QA S5: when the output port changes, master gain goes back to the default.
+    /// Returns true if it was reset.
+    @discardableResult
+    private func checkOutputDevice(_ outputs: [PortInfo]? = nil) -> Bool {
+        let uids = (outputs ?? session.info.outputs).map(\.id).sorted()
+        defer { lastOutputUIDs = uids }
+        guard let last = lastOutputUIDs, last != uids,
+              masterGainDb != Self.engineDefaultMasterGainDb else { return false }
+        setMasterGain(db: Self.engineDefaultMasterGainDb)
+        gainNotice = String(format: "The output device changed, so master gain was reset to %.0f dB. Raise it slowly.",
+                            Self.engineDefaultMasterGainDb)
+        return true
+    }
 
-    /// Passthrough is refused while the output is the phone's own speaker or
-    /// earpiece: the mic would pick it up and howl.
+    // MARK: - Passthrough
+
+    /// The only place passthrough is turned on: a user tap (or the user's answer
+    /// to the ear-device question). Everything is checked against the live route.
     func setPassthrough(_ on: Bool) {
         guard on else {
-            setPassthroughOff(notice: nil)
+            switchPassthroughOff(because: nil)
+            passthroughNotice = nil
             return
         }
         guard isRunning, let engine = io.engine else {
             passthroughNotice = "Start audio first."
             return
         }
-        guard !session.info.outputIsBuiltInSpeakerOrReceiver else {
-            passthroughOn = false
-            passthroughNotice = "Passthrough is blocked while sound would play from the iPhone's own speaker or earpiece: the microphone would pick it up and howl. Connect headphones or hearing aids first."
+        guard !latencyRunning else {
+            passthroughNotice = "Passthrough stays off during the latency test."
             return
         }
+        let outputs = session.liveOutputs()
+        // A route change may not have been handled yet (its main-queue
+        // notification can be queued behind this tap): never enable at a gain
+        // set for another device.
+        if checkOutputDevice(outputs) {
+            passthroughNotice = "The output device changed and master gain was reset. Check it, then turn passthrough on again."
+            return
+        }
+        switch OutputPolicy.evaluate(outputs: outputs, confirmedUIDs: confirmedUIDs) {
+        case .refused(let why):
+            passthroughNotice = why
+            return
+        case .needsConfirmation(let ports):
+            pendingConfirmation = EarDeviceConfirmation(ports: ports)
+            return
+        case .allowed:
+            break
+        }
         hc_set_passthrough_enabled(engine, true)
+        // Optimistic; the next meter poll (<= 50 ms) reads the engine's state.
         passthroughOn = true
         passthroughNotice = nil
+        gainNotice = nil
     }
 
-    private func setPassthroughOff(notice: String?) {
-        if let engine = io.engine { hc_set_passthrough_enabled(engine, false) }
-        // Only explain a forced switch-off if passthrough was actually on.
-        if passthroughOn, let notice { passthroughNotice = notice }
-        passthroughOn = false
+    /// The user answered yes for the ports named in the question: remember them
+    /// and try again. setPassthrough re-checks the live route, so a route that
+    /// changed while the question was open is judged afresh. (No check against
+    /// `pendingConfirmation`: SwiftUI may clear it via the alert's binding
+    /// before or after running the button action.)
+    func confirmEarDevice(_ confirmation: EarDeviceConfirmation) {
+        pendingConfirmation = nil
+        confirmedUIDs.formUnion(confirmation.ports.map(\.id))
+        saveConfirmedDevices()
+        setPassthrough(true)
     }
+
+    func declineEarDevice() {
+        pendingConfirmation = nil
+        passthroughNotice = "Passthrough stays off. It only plays to headphones or hearing devices worn on your ears."
+    }
+
+    /// The question went away without an answer.
+    func dismissEarDeviceQuestion() {
+        pendingConfirmation = nil
+    }
+
+    func forgetConfirmedDevices() {
+        confirmedUIDs.removeAll()
+        saveConfirmedDevices()
+    }
+
+    private func saveConfirmedDevices() {
+        UserDefaults.standard.set(confirmedUIDs.sorted(), forKey: Self.confirmedDevicesKey)
+        confirmedDeviceCount = confirmedUIDs.count
+    }
+
+    /// Turns passthrough off (if there is an engine) and, if it was on, explains why.
+    private func switchPassthroughOff(because notice: String?) {
+        if let engine = io.engine { hc_set_passthrough_enabled(engine, false) }
+        if passthroughOn || enginePassthroughSeen, let notice { passthroughNotice = notice }
+        passthroughOn = false
+        // Already explained: the meter poll must not explain it again.
+        enginePassthroughSeen = false
+    }
+
+    // MARK: - Other controls
 
     func setBufferFrames(_ frames: Int) {
         bufferFrames = frames
@@ -289,7 +453,10 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Phone-only latency test. Never permits passthrough: OutputPolicy refuses
+    /// the speaker, and passthrough is switched off before the override.
     func setSpeakerOverride(_ on: Bool) {
+        if on { switchPassthroughOff(because: "Turned off: sound is going to the iPhone's loudspeaker.") }
         do {
             try session.setSpeakerOverride(on)
         } catch {
@@ -318,6 +485,32 @@ final class AppModel: ObservableObject {
         if let engine = io.engine { hc_set_master_gain_db(engine, db) }
     }
 
+    func setFeedbackGuard(enabled: Bool) {
+        feedbackGuardEnabled = enabled
+        applyFeedbackGuard()
+    }
+
+    func setFeedbackThreshold(db: Float) {
+        feedbackThresholdDb = min(max(db, Self.feedbackThresholdRange.lowerBound), Self.feedbackThresholdRange.upperBound)
+        applyFeedbackGuard()
+    }
+
+    func setFeedbackHold(ms: Float) {
+        feedbackHoldMs = min(max(ms, Self.feedbackHoldRange.lowerBound), Self.feedbackHoldRange.upperBound)
+        applyFeedbackGuard()
+    }
+
+    func resetFeedbackGuardSettings() {
+        feedbackThresholdDb = Self.feedbackDefaultThresholdDb
+        feedbackHoldMs = Self.feedbackDefaultHoldMs
+        applyFeedbackGuard()
+    }
+
+    private func applyFeedbackGuard() {
+        guard let engine = io.engine else { return }
+        hc_set_feedback_guard(engine, feedbackGuardEnabled, feedbackThresholdDb, feedbackHoldMs)
+    }
+
     private func applyAllControls() {
         guard let engine = io.engine else { return }
         hc_set_passthrough_enabled(engine, false)
@@ -326,6 +519,7 @@ final class AppModel: ObservableObject {
             hc_set_input_muted(engine, UInt32(channel.id), channel.muted)
         }
         hc_set_master_gain_db(engine, masterGainDb)
+        applyFeedbackGuard()
     }
 
     /// Keeps existing per-channel settings when the channel count changes.
@@ -365,6 +559,26 @@ final class AppModel: ObservableObject {
         outputPeakDb = Self.db(meters.output_peak)
         limiterReductionDb = meters.limiter_reduction_db
         diagnostics = io.diagnostics()
+        updatePassthroughState(engineOn: meters.passthrough_enabled != 0, engineTrips: meters.feedback_trips)
+    }
+
+    /// Mirrors the engine's passthrough flag and explains a switch-off the app
+    /// did not do itself.
+    private func updatePassthroughState(engineOn: Bool, engineTrips: UInt32) {
+        let newTrips = engineTrips &- engineTripsSeen
+        engineTripsSeen = engineTrips
+        let guardCount = io.engineHandle.routeGuardFired
+        let routeGuardFired = guardCount != routeGuardSeen
+        routeGuardSeen = guardCount
+
+        if newTrips > 0 {
+            feedbackTrips += Int(newTrips)
+            passthroughNotice = Self.feedbackNotice
+        } else if enginePassthroughSeen && !engineOn {
+            passthroughNotice = routeGuardFired ? Self.routeNotice : Self.engineNotice
+        }
+        enginePassthroughSeen = engineOn
+        passthroughOn = engineOn
     }
 
     private func resetMeters() {
@@ -386,22 +600,33 @@ final class AppModel: ObservableObject {
     // MARK: - Latency test
 
     /// Runs the latency test `times` times in a row, starting audio if needed.
+    /// The UI must have told the user to take the earbud / hearing aid out of
+    /// the ear and hold it against the microphone first.
     func runLatencyTest(times: Int) {
         guard !latencyRunning, times >= 1 else { return }
+        latencyNotice = nil
         // Mark as running now, so a second tap during start-up is ignored.
-        latencyPhase = .running(run: 1, of: times)
+        latencyPhase = .running(run: 1, of: times, levelDbfs: Self.latencyStartLevelDbfs)
         latencyTask = Task { [weak self] in
             await self?.runBatch(times: times)
         }
     }
 
     func cancelLatencyTest() {
+        cancelLatencyTest(notice: nil)
+    }
+
+    private func cancelLatencyTest(notice: String?) {
+        if latencyRunning, let notice { latencyNotice = notice }
         latencyTask?.cancel()
         latencyTask = nil
         if latencyRunning, let engine = io.engine { hc_latency_cancel(engine) }
         latencyPhase = .idle
     }
 
+    /// QA M4: the first run starts at -36 dBFS and steps up 6 dB on NO_SIGNAL, up
+    /// to -12 dBFS. Once a level has produced a result, later runs of the batch
+    /// reuse it.
     private func runBatch(times: Int) async {
         if !isRunning { await start() }
         guard isRunning, !Task.isCancelled else {
@@ -412,15 +637,35 @@ final class AppModel: ObservableObject {
         let batch = batchCounter
         var records: [LatencyRecord] = []
         lastBatch = nil
+        var level = Self.latencyStartLevelDbfs
+        var levelFound = false
 
-        for run in 1...times {
-            latencyPhase = .running(run: run, of: times)
-            guard let record = await runOnce(batch: batch, run: run, of: times) else { break }
+        runs: for run in 1...times {
+            var attemptRecord: LatencyRecord?
+            while true {
+                latencyPhase = .running(run: run, of: times, levelDbfs: level)
+                guard let record = await runOnce(batch: batch, run: run, of: times, levelDbfs: level) else {
+                    break runs
+                }
+                attemptRecord = record
+                if record.status == .done {
+                    levelFound = true
+                    break
+                }
+                let next = level + Self.latencyLevelStepDb
+                guard record.status == .noSignal, !levelFound, next <= Self.latencyMaxLevelDbfs + 0.01 else {
+                    break
+                }
+                level = next
+                // Let the previous sweep's echoes die away.
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if Task.isCancelled { break runs }
+            }
+            guard let record = attemptRecord else { break }
             records.append(record)
             log.append(record)
             lastResult = record
             if run < times {
-                // Let the previous sweep's echoes die away.
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 if Task.isCancelled { break }
             }
@@ -434,14 +679,17 @@ final class AppModel: ObservableObject {
     }
 
     /// One measurement. Returns nil if it was cancelled or the engine was replaced.
-    private func runOnce(batch: Int, run: Int, of runs: Int) async -> LatencyRecord? {
+    private func runOnce(batch: Int, run: Int, of runs: Int, levelDbfs: Float) async -> LatencyRecord? {
         guard let engine = io.engine else { return nil }
         let generation = io.generation
         let channel = latencyChannel
         // Snapshot the route the test runs on.
         let info = session.info
 
-        guard hc_latency_start(engine, UInt32(channel), latencyWindowMs, latencyLevelDbfs) else {
+        // hc_latency_start disables passthrough itself and it stays off (C1);
+        // do it here too so the UI says why.
+        switchPassthroughOff(because: "Turned off for the latency test. Put the earbud or hearing aid back in your ear before turning it on again.")
+        guard hc_latency_start(engine, UInt32(channel), latencyWindowMs, levelDbfs) else {
             errorMessage = "The engine refused to start a latency test (already running, or invalid channel)."
             return nil
         }
@@ -472,12 +720,13 @@ final class AppModel: ObservableObject {
                 return nil   // IDLE: cancelled elsewhere
             }
             return makeRecord(info: info, batch: batch, run: run, of: runs, channel: channel,
-                              status: status, result: result)
+                              levelDbfs: levelDbfs, status: status, result: result)
         }
     }
 
     private func makeRecord(info: SessionInfo, batch: Int, run: Int, of runs: Int, channel: Int,
-                            status: LatencyRecord.Status, result: HcLatencyResult) -> LatencyRecord {
+                            levelDbfs: Float, status: LatencyRecord.Status,
+                            result: HcLatencyResult) -> LatencyRecord {
         let done = status == .done
         let finished = status != .timeout
         return LatencyRecord(
@@ -494,6 +743,7 @@ final class AppModel: ObservableObject {
             bufferFrames: info.bufferFrames,
             osInputLatencyMs: info.inputLatency * 1000,
             osOutputLatencyMs: info.outputLatency * 1000,
+            levelDbfs: levelDbfs,
             status: status,
             delayMs: done ? result.delay_ms : nil,
             confidence: done ? result.confidence : nil,
@@ -528,6 +778,7 @@ final class AppModel: ObservableObject {
             "input_name", "input_type", "output_name", "output_type", "input_channel",
             "sample_rate_hz", "buffer_frames", "buffer_ms",
             "os_input_latency_ms", "os_output_latency_ms", "os_total_ms",
+            "test_level_dbfs",
             "status", "measured_delay_ms", "confidence", "reliable", "recorded_peak_dbfs",
         ]
         let iso = ISO8601DateFormatter()
@@ -537,6 +788,7 @@ final class AppModel: ObservableObject {
                 r.inputName, r.inputType, r.outputName, r.outputType, String(r.inputChannel + 1),
                 Self.fmt(r.sampleRate, 0), String(r.bufferFrames), Self.fmt(r.bufferMs, 2),
                 Self.fmt(r.osInputLatencyMs, 2), Self.fmt(r.osOutputLatencyMs, 2), Self.fmt(r.osTotalMs, 2),
+                Self.fmt(Double(r.levelDbfs), 0),
                 r.status.rawValue,
                 r.delayMs.map { Self.fmt($0, 2) } ?? "",
                 r.confidence.map { Self.fmt(Double($0), 1) } ?? "",

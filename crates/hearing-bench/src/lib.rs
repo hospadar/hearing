@@ -10,8 +10,10 @@
 //!   later milestones slot noise suppression etc. in after it).
 //! * [`live`] — cpal input/output streams bridged by a lock-free ring, used by
 //!   the `devices`, `passthrough` and `latency` subcommands.
+//! * [`perf`] — ns per frame of `Engine::process` (the real-time hot path).
 
 pub mod live;
+pub mod perf;
 pub mod pipeline;
 pub mod process;
 pub mod simulate;

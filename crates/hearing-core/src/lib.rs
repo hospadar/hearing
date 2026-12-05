@@ -24,9 +24,15 @@ pub mod meter;
 
 pub use engine::{
     ConfigError, Control, Engine, EngineConfig, LatencyResult, LatencyStatus, CEILING_DB_RANGE,
-    GAIN_DB_RANGE, TEST_LEVEL_DB_RANGE,
+    DEFAULT_GUARD_HOLD_MS, DEFAULT_GUARD_THRESHOLD_DB, GAIN_DB_RANGE, GAIN_FALL_MS, GAIN_FLOOR_DB,
+    GAIN_RISE_MAX_DB_PER_S, GAIN_RISE_MS, GUARD_HOLD_MS_RANGE, GUARD_MAX_GAP_MS,
+    GUARD_THRESHOLD_DB_RANGE, INITIAL_CEILING_DB, INITIAL_MASTER_GAIN_DB, MAX_FRAMES_LIMIT,
+    SAMPLE_RATE_RANGE, TEST_LEVEL_DB_RANGE,
 };
-pub use latency::{ChirpParams, DelayEstimate, DelayEstimator};
+pub use latency::{
+    ChirpParams, DelayEstimate, DelayEstimator, Rejection, MAX_DELAY_MS, MIN_CONFIDENCE,
+    MIN_DELAY_MS,
+};
 pub use limiter::Limiter;
 pub use meter::Meters;
 

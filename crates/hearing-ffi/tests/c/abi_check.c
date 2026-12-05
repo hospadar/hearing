@@ -32,6 +32,8 @@ int main(void) {
     printf("HcMeters.output_peak %zu\n", offsetof(HcMeters, output_peak));
     printf("HcMeters.limiter_reduction_db %zu\n", offsetof(HcMeters, limiter_reduction_db));
     printf("HcMeters.frames_processed %zu\n", offsetof(HcMeters, frames_processed));
+    printf("HcMeters.passthrough_enabled %zu\n", offsetof(HcMeters, passthrough_enabled));
+    printf("HcMeters.feedback_trips %zu\n", offsetof(HcMeters, feedback_trips));
     printf("sizeof_HcLatencyResult %zu\n", sizeof(HcLatencyResult));
     printf("alignof_HcLatencyResult %zu\n", _Alignof(HcLatencyResult));
     printf("HcLatencyResult.status %zu\n", offsetof(HcLatencyResult, status));
@@ -50,6 +52,7 @@ int main(void) {
     hc_set_input_muted(NULL, 0, true);
     hc_set_master_gain_db(NULL, 0.0f);
     hc_set_limiter_ceiling_db(NULL, 0.0f);
+    hc_set_feedback_guard(NULL, true, 12.0f, 250.0f);
     hc_get_meters(NULL, NULL);
     CHECK(!hc_latency_start(NULL, 0, 100.0f, -6.0f));
     hc_latency_cancel(NULL);
@@ -67,8 +70,15 @@ int main(void) {
     hc_set_input_muted(e, 0, false);
     hc_set_master_gain_db(e, -20.0f);
     hc_set_limiter_ceiling_db(e, -1.0f);
+    hc_set_feedback_guard(e, true, 12.0f, 250.0f);
 
     float in[FRAMES * 2] = {0};
+    HcMeters m;
+    memset(&m, 0xff, sizeof m);
+    hc_get_meters(e, &m);
+    CHECK(m.passthrough_enabled == 1);
+    CHECK(m.feedback_trips == 0);
+    CHECK(m.frames_processed == 0 && m.output_peak == 0.0f);
     float out[FRAMES * 2] = {0};
     HcLatencyResult r;
     memset(&r, 0xff, sizeof r);
@@ -88,13 +98,37 @@ int main(void) {
     printf("latency status %d frames %.3f ms %.3f confidence %.1f\n",
            (int)r.status, r.delay_frames, r.delay_ms, (double)r.confidence);
     CHECK(r.status == HC_LATENCY_DONE);
-    CHECK(fabs(r.delay_frames - FRAMES) < 0.5);
+    CHECK(fabs(r.delay_frames - FRAMES) < 0.05);
 
-    HcMeters m;
     memset(&m, 0xff, sizeof m);
     hc_get_meters(e, &m);
     CHECK(m.frames_processed > 0);
     CHECK(m.output_peak > 0.0f && m.output_peak <= 0.8913f);
+    /* The test left passthrough disabled. */
+    CHECK(m.passthrough_enabled == 0);
+    /* Nothing processed since the previous read: zeros. */
+    hc_get_meters(e, &m);
+    CHECK(m.output_peak == 0.0f && m.limiter_reduction_db == 0.0f);
+
+    /* Feedback guard: +30 dB of gain on a loop with -10 dB path gain howls;
+     * the guard (20 ms hold) switches passthrough off and counts a trip. */
+    hc_set_feedback_guard(e, true, 12.0f, 20.0f);
+    hc_set_master_gain_db(e, 30.0f);
+    hc_set_passthrough_enabled(e, true);
+    memset(in, 0, sizeof in);
+    for (int block = 0; block < 400; block++) {
+        hc_engine_process(e, in, out, FRAMES);
+        for (int f = 0; f < FRAMES; f++) {
+            in[f * 2 + 0] = 0.316f * out[f * 2 + 0] + ((f * 7919 + block) % 13 - 6) * 1e-4f;
+            in[f * 2 + 1] = 0.0f;
+        }
+    }
+    hc_get_meters(e, &m);
+    printf("guard trips %u passthrough %u\n", m.feedback_trips, m.passthrough_enabled);
+    CHECK(m.feedback_trips == 1);
+    CHECK(m.passthrough_enabled == 0);
+    for (int i = 0; i < FRAMES * 2; i++) CHECK(out[i] == 0.0f);
+    hc_set_master_gain_db(e, -20.0f);
 
     /* In-place processing (input == output) and NULL input. */
     hc_engine_process(e, out, out, FRAMES);

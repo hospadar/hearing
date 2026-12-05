@@ -31,6 +31,8 @@ Added after the QA fixes (safety behaviour that could only be reasoned about, no
 | 15 | At what level is the test sweep first detected per route (-36 … -12 dBFS), earbud on the mic at about half volume? | Sets the quietest safe default |
 | 16 | Does the passthrough switch flicker after a tap (UI follows the engine's state, read every 50 ms), especially right after an interruption ends? | Usability of the main control |
 | 17 | Can a tap that lands before the route-change handler enable passthrough at the old gain? | The live-route gain check should refuse it |
+| 18 | Does the latency test still detect its sweep on narrowband or heavily processed routes (Bluetooth hands-free at 8 kHz, hearing aids with frequency-dependent delay)? | The test's false-positive check needs sweep energy above about 4 kHz; such routes may report "no signal" |
+| 19 | Does a mild howl (loop gain only a few dB above 1) get past the feedback guard? Does continuous loud ambient sound at high gain trip it falsely? | The guard reacts to how hard the limiter is driven (default: 12 dB over for 250 ms), not to loudness itself |
 
 ## Getting the app onto a phone
 

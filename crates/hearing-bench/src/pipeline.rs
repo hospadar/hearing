@@ -133,17 +133,22 @@ pub struct EngineStage {
     input_peak: [f32; hearing_core::MAX_CHANNELS],
     output_peak: f32,
     max_reduction_db: f32,
+    /// Frames processed so far, and where the feedback guard first tripped.
+    frames: u64,
+    feedback_trips: u32,
+    first_trip_frame: Option<u64>,
+    sample_rate: f64,
 }
 
 impl EngineStage {
-    /// Engine with passthrough on, master gain `gain_db` and the default
-    /// limiter ceiling. `out_channels` copies of the mono engine output.
+    /// Engine with passthrough on, master gain `gain_db`, the default limiter
+    /// ceiling and the feedback guard at its defaults. `out_channels` copies
+    /// of the mono engine output.
     ///
-    /// The engine ramps every gain change (including the initial
-    /// passthrough-enable and master-gain change) over 5 ms. So that offline
-    /// output is not faded in at the start of the file, the engine is primed
-    /// with 20 ms of silence here; it has no algorithmic delay, so this does
-    /// not shift the signal.
+    /// The engine ramps every gain change (a turn-on rises over 150-200 ms).
+    /// So that offline output is not faded in at the start of the file, the
+    /// smoothed parameters are snapped to their targets here
+    /// ([`Engine::snap_to_targets`], a Rust-only offline call).
     pub fn new(
         sample_rate: f64,
         in_channels: usize,
@@ -160,15 +165,7 @@ impl EngineStage {
         .map_err(|e| format!("engine config rejected: {e}"))?;
         control.set_passthrough_enabled(true);
         control.set_master_gain_db(gain_db);
-        let silence = vec![0.0f32; max_frames * in_channels];
-        let mut out = vec![0.0f32; max_frames * out_channels];
-        let mut left = (0.020 * sample_rate).ceil() as usize;
-        while left > 0 {
-            let n = left.min(max_frames);
-            engine.process(Some(&silence[..n * in_channels]), &mut out, n);
-            left -= n;
-        }
-        let _ = control.meters(); // discard priming meters
+        engine.snap_to_targets();
         Ok(Self {
             engine,
             control,
@@ -177,7 +174,19 @@ impl EngineStage {
             input_peak: [0.0; hearing_core::MAX_CHANNELS],
             output_peak: 0.0,
             max_reduction_db: 0.0,
+            frames: 0,
+            feedback_trips: 0,
+            first_trip_frame: None,
+            sample_rate,
         })
+    }
+
+    /// Configure the engine's feedback guard (see
+    /// [`Control::set_feedback_guard`]). When it trips, passthrough goes off
+    /// and the rest of the file is silent, exactly as on a device.
+    pub fn set_feedback_guard(&self, enabled: bool, threshold_db: f32, hold_ms: f32) {
+        self.control
+            .set_feedback_guard(enabled, threshold_db, hold_ms);
     }
 
     /// Control half, e.g. to change gains between blocks.
@@ -191,6 +200,17 @@ impl EngineStage {
         }
         self.output_peak = self.output_peak.max(m.output_peak);
         self.max_reduction_db = self.max_reduction_db.max(m.limiter_reduction_db);
+        if m.feedback_trips > self.feedback_trips && self.first_trip_frame.is_none() {
+            self.first_trip_frame = Some(self.frames);
+        }
+        self.feedback_trips = m.feedback_trips;
+    }
+
+    /// Feedback-guard trips so far.
+    pub fn feedback_trips(&mut self) -> u32 {
+        let m = self.control.meters();
+        self.accumulate(m);
+        self.feedback_trips
     }
 
     /// Largest limiter gain reduction seen so far, dB.
@@ -213,6 +233,7 @@ impl Stage for EngineStage {
     }
     fn process(&mut self, input: &[f32], output: &mut [f32], frames: usize) {
         self.engine.process(Some(input), output, frames);
+        self.frames += frames as u64;
         // Fold meters in periodically so nothing is lost (reads are cheap).
         let m = self.control.meters();
         self.accumulate(m);
@@ -224,8 +245,17 @@ impl Stage for EngineStage {
             .iter()
             .map(|&p| crate::fmt_db(p).trim().to_string())
             .collect();
+        let guard = match self.first_trip_frame {
+            None => "feedback guard: no trip".to_string(),
+            Some(f) => format!(
+                "FEEDBACK GUARD TRIPPED at {:.3} s ({} trip(s)): passthrough switched off, \
+                 the rest of the output is silent",
+                f as f64 / self.sample_rate,
+                self.feedback_trips
+            ),
+        };
         Some(format!(
-            "input peak [{}] dBFS, output peak {} dBFS, max limiter reduction {:.2} dB",
+            "input peak [{}] dBFS, output peak {} dBFS, max limiter reduction {:.2} dB; {guard}",
             ins.join(", "),
             crate::fmt_db(self.output_peak).trim(),
             self.max_reduction_db

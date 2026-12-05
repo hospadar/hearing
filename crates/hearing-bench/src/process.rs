@@ -21,6 +21,10 @@ pub struct ProcessOptions {
     pub gain_db: f32,
     /// Write 32-bit float regardless of the input format.
     pub float_output: bool,
+    /// Keep the engine's feedback guard on (as on a device). With it on, a
+    /// file that drives the limiter above 12 dB for 250 ms switches
+    /// passthrough off for the rest of the file.
+    pub feedback_guard: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,15 +114,16 @@ pub fn build_pipeline(
     channels: usize,
     frames: usize,
     gain_db: f32,
+    feedback_guard: bool,
 ) -> Result<Pipeline, String> {
     let mut p = Pipeline::new(channels, frames);
-    p.push(Box::new(EngineStage::new(
-        sample_rate,
-        channels,
-        channels,
-        frames,
-        gain_db,
-    )?))?;
+    let engine = EngineStage::new(sample_rate, channels, channels, frames, gain_db)?;
+    engine.set_feedback_guard(
+        feedback_guard,
+        hearing_core::DEFAULT_GUARD_THRESHOLD_DB,
+        hearing_core::DEFAULT_GUARD_HOLD_MS,
+    );
+    p.push(Box::new(engine))?;
     // Later milestones: p.push(Box::new(NoiseSuppressor::new(..)))?;
     Ok(p)
 }
@@ -175,7 +180,8 @@ pub fn process_file(opts: &ProcessOptions) -> Result<ProcessReport, String> {
         ));
     }
     let sr = wav.spec.sample_rate as f64;
-    let mut pipeline = build_pipeline(sr, channels, opts.frames, opts.gain_db)?;
+    let mut pipeline =
+        build_pipeline(sr, channels, opts.frames, opts.gain_db, opts.feedback_guard)?;
     let t0 = Instant::now();
     let (out, blocks) = run_pipeline(&mut pipeline, &wav.samples);
     let elapsed = t0.elapsed().as_secs_f64();

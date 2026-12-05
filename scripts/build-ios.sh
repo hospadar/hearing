@@ -46,6 +46,27 @@ if ! xcodebuild -version >/dev/null 2>&1; then
 (The Command Line Tools alone cannot build for iOS.)"
 fi
 
+# `xcodebuild -version` succeeds even when the Xcode license has not been accepted,
+# but every real build step then fails (exit 69) - previously only after the long
+# cargo builds. Ask xcodebuild directly; exit 0 means the license is accepted.
+if ! license_out="$(xcodebuild -license check 2>&1)"; then
+    die "the Xcode license has not been accepted for $(xcode-select -p 2>/dev/null || echo 'the selected Xcode').
+  xcodebuild says: ${license_out}
+An administrator must run once:  sudo xcodebuild -license accept
+(Without admin rights this cannot be fixed locally; use the GitHub Actions build instead.)"
+fi
+
+# cargo links the Rust objects against the iOS SDKs and xcodebuild packages them,
+# so both the device and the simulator SDK must be present in the selected Xcode.
+for sdk in iphoneos iphonesimulator; do
+    if ! sdk_out="$(xcrun --sdk "$sdk" --show-sdk-path 2>&1)" || [[ ! -d "$sdk_out" ]]; then
+        die "the '$sdk' SDK is not available in the selected Xcode ($(xcode-select -p 2>/dev/null || echo '?')).
+  xcrun says: ${sdk_out}
+Install the iOS platform in Xcode > Settings > Components (or: xcodebuild -downloadPlatform iOS),
+or select a full Xcode with: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
+    fi
+done
+
 # xcodegen turns apps/ios/project.yml into Hearing.xcodeproj.
 command -v xcodegen >/dev/null 2>&1 || die "xcodegen not found. Install it with: brew install xcodegen"
 

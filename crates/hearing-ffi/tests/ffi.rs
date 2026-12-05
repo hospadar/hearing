@@ -59,6 +59,7 @@ fn null_arguments_are_no_ops() {
         hc_set_input_muted(null_mut(), 0, true);
         hc_set_master_gain_db(null_mut(), 1.0);
         hc_set_limiter_ceiling_db(null_mut(), -3.0);
+        hc_set_feedback_guard(null_mut(), false, 12.0, 250.0);
         let mut m = HcMeters::default();
         hc_get_meters(null_mut(), &mut m);
         assert_eq!(m, HcMeters::default());
@@ -103,8 +104,9 @@ fn controls_and_meters() {
         let n = FRAMES as usize;
         let input: Vec<f32> = (0..n).flat_map(|_| [0.25f32, 0.5]).collect();
         let mut out = vec![0.0f32; n * 2];
+        // 120 blocks = 320 ms: longer than the slowest gain rise (200 ms).
         let run = |out: &mut Vec<f32>| {
-            for _ in 0..20 {
+            for _ in 0..120 {
                 hc_engine_process(e, input.as_ptr(), out.as_mut_ptr(), FRAMES);
             }
         };
@@ -113,13 +115,16 @@ fn controls_and_meters() {
         run(&mut out);
         assert!(out.iter().all(|&y| y == 0.0));
         let m = meters(e);
-        assert_eq!(m.frames_processed, 20 * FRAMES as u64);
+        assert_eq!(m.frames_processed, 120 * FRAMES as u64);
+        assert_eq!(m.passthrough_enabled, 0);
+        assert_eq!(m.feedback_trips, 0);
         assert!((m.input_peak[0] - 0.25).abs() < 1e-6);
         assert!((m.input_rms[1] - 0.5).abs() < 1e-6);
         assert_eq!(m.output_peak, 0.0);
 
         // Initial master -20 dB: (0.25 + 0.5) * 0.1.
         hc_set_passthrough_enabled(e, true);
+        assert_eq!(meters(e).passthrough_enabled, 1);
         run(&mut out);
         assert!((out[0] - 0.075).abs() < 1e-6, "{}", out[0]);
         assert_eq!(out[0], out[1]);
@@ -141,7 +146,9 @@ fn controls_and_meters() {
         run(&mut out);
         assert!((out[0] - 0.5).abs() < 1e-4);
 
-        // Limiter: +30 dB input gain into a -20 dBFS ceiling.
+        // Limiter: +30 dB input gain into a -20 dBFS ceiling (guard off, as
+        // this holds the limiter at 30 dB of reduction on purpose).
+        hc_set_feedback_guard(e, false, 12.0, 250.0);
         hc_set_input_gain_db(e, 0, 1000.0);
         hc_set_limiter_ceiling_db(e, -20.0);
         let _ = meters(e);
@@ -150,6 +157,11 @@ fn controls_and_meters() {
         let m = meters(e);
         assert!(m.limiter_reduction_db > 20.0, "{m:?}");
         assert!(m.output_peak <= 0.1);
+        assert_eq!(m.feedback_trips, 0);
+        // No audio since the last read: zeros (QA L1).
+        let m = meters(e);
+        assert_eq!((m.output_peak, m.limiter_reduction_db), (0.0, 0.0));
+        assert_eq!(m.input_peak, [0.0; HC_MAX_CHANNELS]);
 
         hc_set_passthrough_enabled(e, false);
         run(&mut out);
@@ -159,7 +171,7 @@ fn controls_and_meters() {
 }
 
 #[test]
-fn oversized_block_is_silence() {
+fn oversized_block_is_silence_and_disables_passthrough() {
     unsafe {
         let e = new_engine(1, 2);
         hc_set_passthrough_enabled(e, true);
@@ -168,6 +180,44 @@ fn oversized_block_is_silence() {
         let mut out = vec![9.0f32; n * 2];
         hc_engine_process(e, input.as_ptr(), out.as_mut_ptr(), n as u32);
         assert!(out.iter().all(|&y| y == 0.0));
+        assert_eq!(meters(e).passthrough_enabled, 0);
+        hc_engine_free(e);
+    }
+}
+
+#[test]
+fn feedback_guard_through_c_abi() {
+    unsafe {
+        // Loud input at +30 dB: the limiter reduces by ~25 dB continuously.
+        let e = new_engine(1, 1);
+        hc_set_master_gain_db(e, 30.0);
+        hc_set_passthrough_enabled(e, true);
+        let n = FRAMES as usize;
+        let input: Vec<f32> = (0..n).map(|i| 0.5 * (i as f32 * 0.1).sin()).collect();
+        let mut out = vec![0.0f32; n];
+        // Disabled: no trip in 1 s. NaN arguments are ignored (still off).
+        hc_set_feedback_guard(e, false, 12.0, 250.0);
+        hc_set_feedback_guard(e, true, f32::NAN, 250.0);
+        for _ in 0..375 {
+            hc_engine_process(e, input.as_ptr(), out.as_mut_ptr(), FRAMES);
+        }
+        let m = meters(e);
+        assert_eq!((m.feedback_trips, m.passthrough_enabled), (0, 1), "{m:?}");
+        // Enabled with a 100 ms hold: trips once, passthrough off, silent.
+        hc_set_feedback_guard(e, true, 12.0, 100.0);
+        for _ in 0..375 {
+            hc_engine_process(e, input.as_ptr(), out.as_mut_ptr(), FRAMES);
+        }
+        let m = meters(e);
+        assert_eq!((m.feedback_trips, m.passthrough_enabled), (1, 0), "{m:?}");
+        assert!(out.iter().all(|&y| y == 0.0));
+        // Explicit enable resumes (and the guard trips again).
+        hc_set_passthrough_enabled(e, true);
+        assert_eq!(meters(e).passthrough_enabled, 1);
+        for _ in 0..375 {
+            hc_engine_process(e, input.as_ptr(), out.as_mut_ptr(), FRAMES);
+        }
+        assert_eq!(meters(e).feedback_trips, 2);
         hc_engine_free(e);
     }
 }
@@ -180,9 +230,10 @@ fn in_place_processing() {
         hc_set_passthrough_enabled(e, true);
         hc_set_master_gain_db(e, 0.0);
         hc_set_limiter_ceiling_db(e, 0.0);
+        // 120 blocks = 320 ms: longer than the slowest gain rise.
         let n = FRAMES as usize;
         let mut buf = vec![0.0f32; n * 2];
-        for _ in 0..20 {
+        for _ in 0..120 {
             for f in 0..n {
                 buf[2 * f] = 0.25;
                 buf[2 * f + 1] = 0.125;
@@ -202,7 +253,7 @@ fn in_place_processing() {
         hc_set_master_gain_db(e, 0.0);
         hc_set_limiter_ceiling_db(e, 0.0);
         let mut buf = vec![0.0f32; n * 2];
-        for _ in 0..20 {
+        for _ in 0..120 {
             buf[n..].fill(0.3);
             let p = buf.as_mut_ptr();
             hc_engine_process(e, p.add(n), p, FRAMES);
@@ -219,8 +270,14 @@ fn latency_test_through_c_abi() {
         assert_eq!(poll(e).status, HcLatencyStatus::Idle);
         assert!(!hc_latency_start(e, 2, 100.0, -6.0), "channel out of range");
         assert!(!hc_latency_start(e, 0, f32::NAN, -6.0));
+        hc_set_passthrough_enabled(e, true);
         assert!(hc_latency_start(e, 1, 150.0, -12.0));
         assert!(!hc_latency_start(e, 1, 150.0, -12.0), "already running");
+        assert_eq!(
+            meters(e).passthrough_enabled,
+            0,
+            "start disables passthrough"
+        );
         assert_eq!(poll(e).status, HcLatencyStatus::Running);
 
         // Next-call digital loopback: output ch0 -> input ch1.
@@ -239,7 +296,8 @@ fn latency_test_through_c_abi() {
             }
         }
         assert_eq!(r.status, HcLatencyStatus::Done, "{r:?}");
-        assert!((r.delay_frames - FRAMES as f64).abs() < 0.5, "{r:?}");
+        assert!((r.delay_frames - FRAMES as f64).abs() < 0.05, "{r:?}");
+        assert_eq!(meters(e).passthrough_enabled, 0, "stays disabled");
         assert!((r.delay_ms - FRAMES as f64 / 48.0).abs() < 0.01, "{r:?}");
         assert!(r.confidence >= 8.0);
         assert!(r.recorded_peak > 0.2 && r.recorded_peak <= 0.26, "{r:?}");
@@ -252,6 +310,12 @@ fn latency_test_through_c_abi() {
         }
         let r = poll(e);
         assert_eq!(r.status, HcLatencyStatus::NoSignal);
+        // NULL input during the capture: NO_SIGNAL.
+        input.fill(0.0);
+        assert!(hc_latency_start(e, 1, 50.0, -6.0));
+        hc_engine_process(e, input.as_ptr(), out.as_mut_ptr(), FRAMES);
+        hc_engine_process(e, null(), out.as_mut_ptr(), FRAMES);
+        assert_eq!(poll(e).status, HcLatencyStatus::NoSignal);
         assert!(hc_latency_start(e, 0, 50.0, -6.0));
         hc_latency_cancel(e);
         assert_eq!(poll(e).status, HcLatencyStatus::Idle);
@@ -280,6 +344,7 @@ fn audio_and_control_threads() {
         for i in 0..2000 {
             hc_set_passthrough_enabled(e, i % 2 == 0);
             hc_set_input_gain_db(e, 0, (i % 40) as f32 - 20.0);
+            hc_set_feedback_guard(e, i % 3 != 0, 12.0, 250.0);
             let _ = meters(e);
             if i % 200 == 0 {
                 hc_latency_start(e, 0, 50.0, -30.0);

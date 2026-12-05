@@ -46,6 +46,8 @@ pub struct HcMeters {
     pub output_peak: f32,
     pub limiter_reduction_db: f32,
     pub frames_processed: u64,
+    pub passthrough_enabled: u32,
+    pub feedback_trips: u32,
 }
 
 /// `HcLatencyStatus`. A C enum is `int`-sized on every target we build for;
@@ -82,7 +84,9 @@ mod layout {
     const _: () = assert!(offset_of!(HcMeters, output_peak) == 64);
     const _: () = assert!(offset_of!(HcMeters, limiter_reduction_db) == 68);
     const _: () = assert!(offset_of!(HcMeters, frames_processed) == 72);
-    const _: () = assert!(size_of::<HcMeters>() == 80);
+    const _: () = assert!(offset_of!(HcMeters, passthrough_enabled) == 80);
+    const _: () = assert!(offset_of!(HcMeters, feedback_trips) == 84);
+    const _: () = assert!(size_of::<HcMeters>() == 88);
     const _: () = assert!(align_of::<HcMeters>() == align_of::<u64>());
     const _: () = assert!(offset_of!(HcLatencyResult, status) == 0);
     const _: () = assert!(offset_of!(HcLatencyResult, delay_frames) == 8);
@@ -111,6 +115,8 @@ impl From<Meters> for HcMeters {
             output_peak: m.output_peak,
             limiter_reduction_db: m.limiter_reduction_db,
             frames_processed: m.frames_processed,
+            passthrough_enabled: m.passthrough_enabled as u32,
+            feedback_trips: m.feedback_trips,
         }
     }
 }
@@ -206,7 +212,8 @@ pub unsafe extern "C" fn hc_engine_process(
 
     if frames > h.max_frames || input.is_null() {
         // Oversized blocks are answered with silence by the core without
-        // reading the input, so do not form an input slice at all.
+        // reading the input, so do not form an input slice at all. A NULL
+        // input is silence (and fails a running latency test).
         // SAFETY: caller guarantees `output` is valid for out_len writes.
         let out = unsafe { std::slice::from_raw_parts_mut(output, out_len) };
         eng.process(None, out, frames);
@@ -293,6 +300,23 @@ pub unsafe extern "C" fn hc_set_master_gain_db(engine: *mut HcEngine, gain_db: f
 pub unsafe extern "C" fn hc_set_limiter_ceiling_db(engine: *mut HcEngine, ceiling_dbfs: f32) {
     if let Some(h) = unsafe { engine_ref(engine) } {
         h.control.set_limiter_ceiling_db(ceiling_dbfs);
+    }
+}
+
+/// Feedback guard: threshold clamped to [3, 40] dB, hold to [20, 2000] ms.
+/// A NaN threshold or hold makes the call a no-op. See hearing.h.
+///
+/// # Safety
+/// `engine` must be NULL or live.
+#[no_mangle]
+pub unsafe extern "C" fn hc_set_feedback_guard(
+    engine: *mut HcEngine,
+    enabled: bool,
+    threshold_db: f32,
+    hold_ms: f32,
+) {
+    if let Some(h) = unsafe { engine_ref(engine) } {
+        h.control.set_feedback_guard(enabled, threshold_db, hold_ms);
     }
 }
 
