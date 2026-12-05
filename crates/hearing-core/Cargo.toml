@@ -1,0 +1,13 @@
+[package]
+name = "hearing-core"
+description = "Real-time audio core of the live-listen app: passthrough graph, limiter, meters, latency test."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# FFT-based cross-correlation for the latency estimator. Only used on the
+# control thread (planning and buffers are created in Engine::new).
+realfft.workspace = true

@@ -1,0 +1,31 @@
+[workspace]
+# crates/hearing-bench (Mac CLI) will be added here in a later milestone.
+members = ["crates/hearing-core", "crates/hearing-ffi"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+hearing-core = { path = "crates/hearing-core" }
+realfft = "3.4"
+
+# Release build of the real-time library: maximum optimisation, whole-program
+# LTO and a single codegen unit so the per-sample loops inline fully.
+# panic = "abort": the C ABI must never unwind, and a panic in an audio
+# callback is unrecoverable anyway. (Tests always build with unwinding.)
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# Keep dependencies (rustfft) optimised in dev/test builds so the delay
+# estimator tests, which run many 131072-point FFTs, stay fast.
+[profile.dev.package."*"]
+opt-level = 3

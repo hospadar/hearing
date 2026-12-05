@@ -1,0 +1,17 @@
+[package]
+name = "hearing-ffi"
+description = "C ABI over hearing-core (see include/hearing.h)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hearing_ffi"
+# staticlib: libhearing_ffi.a linked into the iOS app. rlib: lets the Rust
+# tests (and later hearing-bench) call the C ABI directly.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+hearing-core.workspace = true
