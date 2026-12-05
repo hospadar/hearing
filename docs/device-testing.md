@@ -19,6 +19,19 @@ phone".
 | 8 | CPU cost per block of each noise-suppression mode on the phone (A vs B comparisons go here as they arise) | Decides which modes are viable on older phones |
 | 9 | Does the render callback stay free of Swift runtime calls (Instruments, System Trace)? | Glitch-free audio |
 
+Added after the QA fixes (safety behaviour that could only be reasoned about, not run):
+
+| # | Question | Why it matters |
+|---|---|---|
+| 10 | What output port type and UID do MFi hearing aids report? Is it `.bluetoothLE`, and is the UID stable across reconnects? Same for USB DACs | The output allowlist and the remembered "this is an ear device" answer depend on it; a different type would be refused (the refusal message names the type) |
+| 11 | Which thread does the immediate (`queue: nil`) route-change observer run on, and by how many ms does it beat the main-thread handler? | It is the first line of defence when headphones disconnect |
+| 12 | Do the app's own session changes (category, buffer size, input channel count with a USB lav, buffer re-apply after a Bluetooth rate change) post route changes with unchanged port UIDs? | They must not cancel a running latency test or switch passthrough off |
+| 13 | Does the speaker override post an `.override` route change? | Expect passthrough off and a gain-reset note when switching to and from the speaker |
+| 14 | Actual sample rate per route after activation, and whether re-applying the buffer duration changes what iOS grants | Latency floor per route |
+| 15 | At what level is the test sweep first detected per route (-36 … -12 dBFS), earbud on the mic at about half volume? | Sets the quietest safe default |
+| 16 | Does the passthrough switch flicker after a tap (UI follows the engine's state, read every 50 ms), especially right after an interruption ends? | Usability of the main control |
+| 17 | Can a tap that lands before the route-change handler enable passthrough at the old gain? | The live-route gain check should refuse it |
+
 ## Getting the app onto a phone
 
 The development Mac cannot run Xcode (no admin rights to accept the license). The app is compiled
