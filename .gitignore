@@ -1,0 +1,13 @@
+# Rust
+/target/
+
+# Xcode / iOS
+apps/ios/*.xcodeproj/
+apps/ios/build/
+apps/ios/Frameworks/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# macOS
+.DS_Store
