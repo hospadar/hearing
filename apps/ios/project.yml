@@ -75,3 +75,15 @@ targets:
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
 
         ENABLE_PREVIEWS: YES
+
+# Shared scheme, so `xcodebuild -scheme Hearing` (CI, .github/workflows/ios.yml)
+# works on a fresh checkout without Xcode having auto-created one.
+schemes:
+  Hearing:
+    build:
+      targets:
+        Hearing: all
+    run:
+      config: Debug
+    archive:
+      config: Release

@@ -1,0 +1,252 @@
+# Compile check for the iOS app on a GitHub-hosted Mac: builds the Rust core for
+# iOS, packages HearingCore.xcframework, generates the Xcode project with xcodegen,
+# then runs `xcodebuild build` (no signing) for the iOS Simulator and for a generic
+# iPhone. Nothing is signed, installed or uploaded to Apple.
+#
+# Cost: macOS minutes are scarce on a private repo (~190/month on the free plan),
+# so this only runs on demand or when iOS-relevant files change on main.
+# Failures are written to the job summary and as annotations, so the cause can be
+# read from the run's web page without downloading logs.
+
+name: iOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: "Xcode version installed on the runner image (folder /Applications/Xcode_<version>.app)"
+        required: false
+        default: "26.6"
+  push:
+    branches: [main]
+    paths:
+      - "apps/ios/**"
+      - "crates/**"
+      - "scripts/build-ios.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ios.yml"
+
+# A newer push supersedes a running build: cancel it to save macOS minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Explicit `shell: bash` gives `bash -eo pipefail`, so `xcodebuild | tee` fails
+    # when xcodebuild fails.
+    shell: bash
+
+jobs:
+  build:
+    name: Build iOS app (simulator + device, unsigned)
+    # Standard Apple-silicon runner, macOS 26 image. Pinned instead of
+    # macos-latest so an image migration cannot change the toolchain silently.
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      # Select Xcode explicitly instead of relying on the image default.
+      # 26.6 ships the iOS 26.5 SDK; the iOS 26.5 simulator runtime is installed
+      # on the image, so generic simulator builds do not hit "platform not installed".
+      XCODE_VERSION: ${{ inputs.xcode || '26.6' }}
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode || '26.6' }}.app/Contents/Developer
+      LOGS: ${{ github.workspace }}/ci-logs
+      DERIVED_DATA: ${{ github.workspace }}/ci-derived-data
+      CARGO_TERM_COLOR: never
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Select Xcode
+        id: xcode
+        run: |
+          mkdir -p "$LOGS"
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "::error title=Xcode not found::Xcode $XCODE_VERSION is not installed on this runner image ($ImageOS $ImageVersion). Installed: $(ls -d /Applications/Xcode_*.app | xargs -n1 basename | tr '\n' ' ')"
+            exit 1
+          fi
+          xcodebuild -version | tee "$LOGS/xcode-version.txt"
+          xcrun --sdk iphonesimulator --show-sdk-version | sed 's/^/iOS Simulator SDK /' | tee -a "$LOGS/xcode-version.txt"
+          xcrun --sdk iphoneos --show-sdk-version | sed 's/^/iOS SDK /' | tee -a "$LOGS/xcode-version.txt"
+
+      # rustup and stable Rust are preinstalled on the macOS images; only the iOS
+      # targets need adding.
+      - name: Rust iOS targets
+        id: rust
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc --version | tee "$LOGS/rust-version.txt"
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The Rust half usually succeeds even when the Swift build fails; keep it cached.
+          cache-on-failure: true
+
+      # xcodegen is not on the image. A Homebrew bottle installs in well under a minute.
+      - name: Install xcodegen
+        id: xcodegen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Build Rust xcframework and generate Xcode project
+        id: prep
+        run: scripts/build-ios.sh 2>&1 | tee "$LOGS/build-ios.log"
+
+      - name: xcodebuild (iOS Simulator, arm64)
+        id: sim
+        continue-on-error: true
+        run: |
+          xcodebuild build \
+            -project apps/ios/Hearing.xcodeproj \
+            -scheme Hearing \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$DERIVED_DATA" \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            2>&1 | tee "$LOGS/xcodebuild-simulator.log"
+
+      # Also compile and link the arm64 device slice (unsigned) so that
+      # device-only problems show up too.
+      - name: xcodebuild (generic iOS device, unsigned)
+        id: device
+        continue-on-error: true
+        run: |
+          xcodebuild build \
+            -project apps/ios/Hearing.xcodeproj \
+            -scheme Hearing \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DATA" \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            2>&1 | tee "$LOGS/xcodebuild-device.log"
+
+      # Turns compiler/linker errors from the logs into GitHub annotations (shown on
+      # the run page and in the commit's checks) and writes the job summary.
+      - name: Report errors
+        if: always()
+        env:
+          OUT_XCODE: ${{ steps.xcode.outcome }}
+          OUT_RUST: ${{ steps.rust.outcome }}
+          OUT_XCODEGEN: ${{ steps.xcodegen.outcome }}
+          OUT_PREP: ${{ steps.prep.outcome }}
+          OUT_SIM: ${{ steps.sim.outcome }}
+          OUT_DEVICE: ${{ steps.device.outcome }}
+        run: |
+          set +e
+          mkdir -p "$LOGS"
+          errors="$LOGS/errors.txt"
+          : > "$errors"
+
+          esc() { local s="$1"; s="${s//'%'/%25}"; s="${s//$'\r'/%0D}"; printf '%s' "$s"; }
+
+          # Swift/clang diagnostics: /abs/path/File.swift:12:5: error: message
+          for log in "$LOGS"/xcodebuild-*.log "$LOGS"/build-ios.log; do
+            [[ -f "$log" ]] || continue
+            grep -E '^/[^:]+:[0-9]+(:[0-9]+)?: (fatal )?error: ' "$log" >> "$errors"
+          done
+          sort -u "$errors" -o "$errors"
+          # groups: 1 file, 2 line, 4 column (optional), 6 message
+          re='^(/[^:]+):([0-9]+):(([0-9]+):)? (fatal )?error: (.*)$'
+          head -n 40 "$errors" | while IFS= read -r line; do
+            if [[ "$line" =~ $re ]]; then
+              file="${BASH_REMATCH[1]#"$GITHUB_WORKSPACE"/}"
+              col="${BASH_REMATCH[4]}"
+              echo "::error file=$file,line=${BASH_REMATCH[2]}${col:+,col=$col}::$(esc "${BASH_REMATCH[6]}")"
+            fi
+          done
+
+          # Rust errors: "error[E0308]: msg" followed by "  --> crates/x.rs:10:5"
+          if [[ -f "$LOGS/build-ios.log" ]]; then
+            awk '/^error(\[E[0-9]+\])?: /{msg=$0; next}
+                 msg != "" && /^ *--> /{sub(/^ *--> /,""); split($0,p,":");
+                   printf "::error file=%s,line=%s,col=%s::%s\n", p[1], p[2], p[3], msg; msg=""; n++}
+                 n>=20{exit}' "$LOGS/build-ios.log"
+          fi
+
+          # Errors without a source location: linker, xcodebuild, script failures.
+          other="$LOGS/other-errors.txt"
+          : > "$other"
+          for log in "$LOGS"/xcodebuild-*.log "$LOGS"/build-ios.log; do
+            [[ -f "$log" ]] || continue
+            grep -E '^(ld: |clang: error|xcodebuild: error|error: |Undefined symbols|[[:space:]]+"_[^"]+", referenced from)' "$log" \
+              | grep -v -E '^/' >> "$other"
+          done
+          awk '!seen[$0]++' "$other" | head -n 15 | while IFS= read -r line; do
+            echo "::error title=Build error::$(esc "$line")"
+          done
+
+          # ---- Job summary ----
+          icon() { case "$1" in success) echo "pass";; failure) echo "**FAIL**";; skipped|"") echo "skipped";; *) echo "$1";; esac; }
+          {
+            echo "## iOS build"
+            echo
+            echo "- Runner image: \`${ImageOS:-?} ${ImageVersion:-?}\`"
+            echo "- Xcode: \`$(tr '\n' ' ' 2>/dev/null < "$LOGS/xcode-version.txt" || echo "not selected ($XCODE_VERSION)")\`"
+            echo "- Rust: \`$(cat "$LOGS/rust-version.txt" 2>/dev/null || echo '?')\`"
+            echo
+            echo "| Step | Result |"
+            echo "|---|---|"
+            echo "| Select Xcode $XCODE_VERSION | $(icon "$OUT_XCODE") |"
+            echo "| Rust iOS targets | $(icon "$OUT_RUST") |"
+            echo "| Install xcodegen | $(icon "$OUT_XCODEGEN") |"
+            echo "| scripts/build-ios.sh (cargo, xcframework, xcodegen) | $(icon "$OUT_PREP") |"
+            echo "| xcodebuild iOS Simulator | $(icon "$OUT_SIM") |"
+            echo "| xcodebuild generic iOS device | $(icon "$OUT_DEVICE") |"
+            echo
+            if [[ -s "$errors" || -s "$other" ]]; then
+              echo "### First errors"
+              echo
+              echo '```'
+              { sed "s|$GITHUB_WORKSPACE/||" "$errors"; awk '!seen[$0]++' "$other"; } | head -n 50
+              echo '```'
+            fi
+            if [[ "$OUT_PREP" == "failure" && -f "$LOGS/build-ios.log" ]]; then
+              echo "### Last 40 lines of scripts/build-ios.sh"
+              echo
+              echo '```'
+              tail -n 40 "$LOGS/build-ios.log"
+              echo '```'
+            fi
+            for k in simulator device; do
+              f="$LOGS/xcodebuild-$k.log"
+              if [[ -f "$f" ]] && grep -q 'BUILD FAILED\|failed with a nonzero exit code\|error:' "$f" && [[ ! -s "$errors" && ! -s "$other" ]]; then
+                echo "### Last 40 lines of xcodebuild ($k)"
+                echo
+                echo '```'
+                tail -n 40 "$f"
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload build logs
+        if: failure() || steps.sim.outcome == 'failure' || steps.device.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ios-build-logs
+          path: ci-logs/
+          retention-days: 5
+          if-no-files-found: ignore
+
+      # The two xcodebuild steps use continue-on-error so that both always run and
+      # are both reported; fail the job here if either failed.
+      - name: Fail if an xcodebuild step failed
+        if: steps.sim.outcome == 'failure' || steps.device.outcome == 'failure'
+        run: |
+          echo "::error::xcodebuild failed (simulator: ${{ steps.sim.outcome }}, device: ${{ steps.device.outcome }}). See the job summary and annotations."
+          exit 1
