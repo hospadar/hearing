@@ -1,0 +1,25 @@
+[package]
+name = "hearing-bench"
+description = "Desktop bench for hearing-core: device listing, live passthrough, acoustic latency test, offline WAV processing and a hardware-free loopback simulation."
+version.workspace = true
+edition.workspace = true
+# cpal 0.18 needs Rust 1.85. This is a desktop-only tool, so it does not hold
+# the core crates (workspace rust-version) back.
+rust-version = "1.85"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hearing-bench"
+path = "src/main.rs"
+
+[dependencies]
+hearing-core.workspace = true
+# Live audio I/O (CoreAudio on macOS, ALSA on Linux).
+cpal = "0.18.2"
+# Lock-free SPSC ring bridging the input callback to the output callback.
+rtrb = "0.4.1"
+# WAV reading/writing for the offline `process` harness.
+hound = "3.5.1"
+# Command-line parsing.
+clap = { version = "4.5", features = ["derive"] }

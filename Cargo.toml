@@ -1,6 +1,5 @@
 [workspace]
-# crates/hearing-bench (Mac CLI) will be added here in a later milestone.
-members = ["crates/hearing-core", "crates/hearing-ffi"]
+members = ["crates/hearing-core", "crates/hearing-ffi", "crates/hearing-bench"]
 resolver = "2"
 
 [workspace.package]

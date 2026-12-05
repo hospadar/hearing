@@ -1,0 +1,80 @@
+# Rust checks on a Linux runner (cheap minutes): formatting, clippy, the full
+# test suite, a hardware-free end-to-end latency smoke test, and an
+# (unofficial) iOS compile gate for the C-ABI crate. No macOS jobs here; see
+# ios.yml for the on-demand Mac build.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A newer push to the same branch/PR supersedes a running check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test, simulate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # cpal (used by crates/hearing-bench) builds alsa-sys on Linux, which
+      # needs the ALSA headers and pkg-config. No sound card is needed: CI only
+      # runs the hardware-free `simulate`/`process` paths.
+      - name: Install ALSA headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      # Pinned to the toolchain used for development, so a new stable release
+      # cannot fail CI with new clippy lints unannounced. Bump deliberately.
+      - uses: dtolnay/rust-toolchain@1.91.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Includes crates/hearing-ffi/tests/c_abi.rs, which compiles a C program
+      # with the runner's `cc` (gcc) and links libhearing_ffi.a with `-lm`.
+      # The other native libraries Rust's std needs on Linux (libgcc_s for
+      # unwinding; pthread/dl/rt/util, which glibc >= 2.34 folds into libc)
+      # are linked by gcc's default link line, so no skip is needed.
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: Latency smoke test (software loopback, 137 ms)
+        run: cargo run -p hearing-bench -- simulate --delay-ms 137
+
+      # Apple targets are not officially supported on a Linux host. `check`
+      # never links, so this usually works and catches iOS-only compile
+      # errors early, but a failure here must not block a merge.
+      - name: Add iOS target
+        continue-on-error: true
+        run: rustup target add aarch64-apple-ios
+
+      - name: iOS compile gate (cargo check, unofficial on Linux)
+        continue-on-error: true
+        run: cargo check -p hearing-ffi --target aarch64-apple-ios
